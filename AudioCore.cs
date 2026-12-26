@@ -273,7 +273,10 @@ public static class AudioCore
 
     internal static string[] Defaults(int flow)
     {
-        return new[] { Default(flow,0), Default(flow,1), Default(flow,2) };
+        CheckFlow(flow);
+        var en = (IEnum)new MMEnumerator();
+        try { return new[] { ReadDefault(en,flow,0), ReadDefault(en,flow,1), ReadDefault(en,flow,2) }; }
+        finally { Release(en); }
     }
 
     internal static void RouteRoles(string[] targets, int flow, string[] expected, Action writesComplete = null)

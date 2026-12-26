@@ -9,6 +9,8 @@ using System.Text.RegularExpressions;
 internal sealed class EqPreset
 {
     public const int Rate=48000;
+    EqMatcher.ModelKey index;
+    internal EqMatcher.ModelKey Index { get { return index ?? (index=new EqMatcher.ModelKey(Model)); } }
     public string Model { get; private set; }
     // "over-ear" or "in-ear", the oratory1990 folder the measurement comes from.
     public string Category { get; private set; }
@@ -43,8 +45,9 @@ internal sealed class EqPreset
             item.preamp=Number(body[0].Split(' ')[1]);
             foreach (var row in body.Skip(1)) {
                 var parts=row.Split(' ');
-                item.bands.Add(new Band(parts[3],Number(parts[5]),Number(parts[8]),Number(parts[11])));
-                item.rows.Add(new EqRow(parts[3],Number(parts[5]),Number(parts[8]),Number(parts[11])));
+                double hz=Number(parts[5]),gain=Number(parts[8]),q=Number(parts[11]);
+                item.bands.Add(new Band(parts[3],hz,gain,q));
+                item.rows.Add(new EqRow(parts[3],hz,gain,q));
             }
             list.Add(item);
         }

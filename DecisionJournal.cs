@@ -25,6 +25,14 @@ internal sealed class SwitchEvidence
     public int ModelVersion { get; set; }
     public string[] PresenceEvidence { get; set; }
     public string GuardCode { get; set; }
+    internal SwitchEvidence Copy()
+    {
+        var copy=(SwitchEvidence)MemberwiseClone();
+        if (Eligible!=null) copy.Eligible=(string[])Eligible.Clone();
+        if (PresenceEvidence!=null) copy.PresenceEvidence=(string[])PresenceEvidence.Clone();
+        if (Ranked!=null) copy.Ranked=Ranked.Select(r=>r==null ? null : r.Copy()).ToArray();
+        return copy;
+    }
     public string SkipCode()
     {
         if (Ranked == null) return null;
@@ -91,6 +99,7 @@ internal sealed class RouteTiming
     public long DecisionMs { get; set; }
     public long? WriteMs { get; set; }
     public long? ReadbackMs { get; set; }
+    internal RouteTiming Copy() { return (RouteTiming)MemberwiseClone(); }
     public static long Elapsed(long origin,long tick)
     {
         return (long)((tick-origin)*1000.0/System.Diagnostics.Stopwatch.Frequency);
@@ -110,6 +119,8 @@ internal sealed class DecisionRecord
     public string ReasonCode { get; set; }
     public RouteTiming Timing { get; set; }
     public long? LatencyMs { get; set; }
+    // null = legacy trace, 0 = awaiting a second live observation, >=30 = verified interval.
+    public int? ObservedSeconds { get; set; }
     public SwitchEvidence Evidence { get; set; }
     public string Target { get; set; }
     public bool Imported { get; set; }
@@ -117,6 +128,17 @@ internal sealed class DecisionRecord
     public string Scene { get; set; }
     public string[] InputBefore { get; set; }
     public string[] InputAfter { get; set; }
+
+    internal DecisionRecord Copy()
+    {
+        var copy=(DecisionRecord)MemberwiseClone();
+        if (Before!=null) copy.Before=(string[])Before.Clone();
+        if (InputBefore!=null) copy.InputBefore=(string[])InputBefore.Clone();
+        if (InputAfter!=null) copy.InputAfter=(string[])InputAfter.Clone();
+        if (Timing!=null) copy.Timing=Timing.Copy();
+        if (Evidence!=null) copy.Evidence=Evidence.Copy();
+        return copy;
+    }
 
     public static DecisionRecord Create(string source, string candidates, string reason, string result)
     {
@@ -139,7 +161,10 @@ internal sealed class DecisionJournal
 
     static List<DecisionRecord> Load(string file)
     {
-        var doc = JsonFile.Read<Document>(file);
+        return Validate(JsonFile.Read<Document>(file));
+    }
+    static List<DecisionRecord> Validate(Document doc)
+    {
         if (doc == null || doc.Version != 1 || doc.Entries == null || doc.Entries.Any(r =>
             r == null || String.IsNullOrEmpty(r.Id) || r.Utc == default(DateTime) || r.Result == null))
             throw new InvalidDataException("不支持的决策日志格式。");
@@ -149,38 +174,119 @@ internal sealed class DecisionJournal
     static List<DecisionRecord> Recent(IEnumerable<DecisionRecord> all)
     {
         var now = DateTime.UtcNow;
-        return all.Where(r => r.Utc.ToUniversalTime() >= now.AddDays(-30) && r.Utc.ToUniversalTime() <= now.AddMinutes(5))
-            .OrderByDescending(r => r.Utc.ToUniversalTime()).Take(1500).OrderBy(r => r.Utc.ToUniversalTime()).ToList();
+        var oldest=now.AddDays(-30);
+        var newest=now.AddMinutes(5);
+        var rows=all.Where(r=>r.Utc.ToUniversalTime()>=oldest && r.Utc.ToUniversalTime()<=newest)
+            .OrderBy(r=>r.Utc.ToUniversalTime()).ToList();
+        // For identical millisecond timestamps retain the latest insertion, including the intent.
+        if (rows.Count>1500) rows.RemoveRange(0,rows.Count-1500);
+        return rows;
     }
 
+    // The per-path mutex protects the file AND this snapshot. Do not let callers mutate
+    // prepared intents or earlier evidence through objects returned by Records().
+    const int MaxBytes=8*1024*1024;
+    readonly JavaScriptSerializer codec=new JavaScriptSerializer { MaxJsonLength=Int32.MaxValue };
+    List<DecisionRecord> cached;
+    Dictionary<DecisionRecord,string> encoded=new Dictionary<DecisionRecord,string>();
+    long length=-1;
+    DateTime stamp;
+    string text;
+
+    List<DecisionRecord> LoadLocal(bool forWrite)
+    {
+        var info=new FileInfo(path);
+        if (!info.Exists) {
+            cached=null; text=null; encoded.Clear();
+            return new List<DecisionRecord>();
+        }
+        if (info.Length>MaxBytes) throw new InvalidDataException("文件过大。");
+        if (forWrite || cached==null || info.Length!=length || info.LastWriteTimeUtc!=stamp) {
+            // Never merge against a timestamp alone, even on a coarse filesystem.
+            string disk=File.ReadAllText(path,Encoding.UTF8);
+            if (disk!=text || cached==null) {
+                cached=Validate(codec.Deserialize<Document>(disk));
+                text=disk;
+                encoded.Clear();
+                IndexSerializedRows(disk);
+            }
+            length=info.Length;
+            stamp=info.LastWriteTimeUtc;
+        }
+        return new List<DecisionRecord>(cached);
+    }
+    const string Prefix="{\"Version\":1,\"Entries\":[";
+    // Reuse row text from our compact v1 document only AFTER normal deserialization and
+    // validation. Other encodings or layouts simply use the framework serializer.
+    void IndexSerializedRows(string json)
+    {
+        if (!json.StartsWith(Prefix,StringComparison.Ordinal) || !json.EndsWith("]}",StringComparison.Ordinal)) return;
+        var slices=new Dictionary<DecisionRecord,string>(cached.Count);
+        int start=Prefix.Length,depth=0;
+        bool quoted=false;
+        for (int i=start;i<json.Length-2;i++) {
+            char c=json[i];
+            if (quoted && c=='\\') { i++; continue; }
+            if (c=='"') { quoted=!quoted; continue; }
+            if (quoted) continue;
+            if (c=='{') depth++;
+            else if (c=='}' && --depth==0) {
+                if (slices.Count>=cached.Count || json[start]!='{' ||
+                    (i+1!=json.Length-2 && json[i+1]!=',')) return;
+                slices.Add(cached[slices.Count],json.Substring(start,i-start+1));
+                start=i+2;
+                i++;
+            } else if (depth<=0) return;
+        }
+        if (!quoted && depth==0 && slices.Count==cached.Count && start==json.Length-1) encoded=slices;
+    }
+    internal void Warm()
+    {
+        JsonFile.Locked(path,delegate {
+            foreach (var row in LoadLocal(false))
+                if (!encoded.ContainsKey(row)) encoded.Add(row,codec.Serialize(row));
+            return true;
+        });
+    }
     public List<DecisionRecord> Records()
     {
         return JsonFile.Locked(path,delegate {
-            var entries = LoadLocal();
-            var current = Recent(entries);
-            if (current.Count != entries.Count) Save(current);
-            return current;
+            var entries=LoadLocal(false);
+            var current=Recent(entries);
+            if (current.Count!=entries.Count) {
+                current=Recent(LoadLocal(true));
+                Save(current);
+            }
+            return current.Select(r=>r.Copy()).ToList();
         });
     }
-    List<DecisionRecord> LoadLocal() { return File.Exists(path) ? Load(path) : new List<DecisionRecord>(); }
     void Save(List<DecisionRecord> next)
     {
-        var serializer = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
-        var document = new Document { Version = 1, Entries = next };
-        for (;;)
-        {
-            string json = serializer.Serialize(document);
-            int bytes = Encoding.UTF8.GetByteCount(json);
-            if (bytes <= 8 * 1024 * 1024) { JsonFile.SaveJson(path,json); return; }
-            if (next.Count <= 1) throw new InvalidDataException("单条决策记录过大");
-            int excess = (int)Math.Ceiling(next.Count * (1.0 - 8.0 * 1024 * 1024 / bytes));
-            next.RemoveRange(0,Math.Min(next.Count - 1,excess));
+        var rows=new Dictionary<DecisionRecord,string>(next.Count);
+        foreach(var r in next) {
+            string value;
+            if (!encoded.TryGetValue(r,out value)) value=codec.Serialize(r);
+            rows[r]=value;
+        }
+        for (;;) {
+            string json=Prefix+String.Join(",",next.Select(r=>rows[r]))+"]}";
+            int bytes=Encoding.UTF8.GetByteCount(json);
+            if (bytes<=MaxBytes) {
+                JsonFile.SaveJson(path,json);
+                cached=next; text=json; encoded=rows;
+                stamp=File.GetLastWriteTimeUtc(path); length=bytes;
+                return;
+            }
+            if (next.Count<=1) throw new InvalidDataException("单条决策记录过大");
+            int excess=Math.Min(next.Count-1,(int)Math.Ceiling(next.Count*(1.0-(double)MaxBytes/bytes)));
+            for (int i=0;i<excess;i++) rows.Remove(next[i]);
+            next.RemoveRange(0,excess);
         }
     }
     void Change(Action<List<DecisionRecord>> update)
     {
         JsonFile.Locked(path,delegate {
-            var entries = LoadLocal();
+            var entries = LoadLocal(true);
             update(entries);
             Save(Recent(entries));
             return true;
@@ -188,7 +294,22 @@ internal sealed class DecisionJournal
         var changed = Changed;
         if (changed != null) changed();
     }
-    public void Add(DecisionRecord record) { Change(all => all.Add(record)); }
+    public void Add(DecisionRecord record) { Change(all => all.Add(record.Copy())); }
+    public void AddRange(IEnumerable<DecisionRecord> batch)
+    {
+        Change(all=>all.AddRange(batch.Select(row=>row.Copy())));
+    }
+    public void ConfirmStay(string id,int seconds)
+    {
+        if (seconds<30) return;
+        Change(all=>{
+            int i=all.FindLastIndex(r=>!r.Imported && r.Id==id && r.ObservedSeconds==0);
+            if (i<0) return;
+            var copy=all[i].Copy();
+            copy.ObservedSeconds=seconds;
+            all[i]=copy;
+        });
+    }
     public void Clear() { Change(all=>all.Clear()); }
     public void Export(string file) { JsonFile.Save(file,new Document { Version = 1, Entries = Records() }); }
     public void Import(string file)

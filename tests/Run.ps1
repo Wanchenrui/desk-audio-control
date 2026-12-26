@@ -36,7 +36,7 @@ $tempName = 'DeskAudio.Tests.' + [Guid]::NewGuid().ToString('N') + '.exe'
 $tempExe = Join-Path ([IO.Path]::GetTempPath()) $tempName
 
 try {
-    foreach ($suite in 'DiscoveryTest', 'PresenceTest', 'SmartPolicyTest', 'EndpointCacheTest', 'ScanGateTest', 'FoundationTest', 'SceneSwitchTest', 'TuningTest') {
+    foreach ($suite in 'DiscoveryTest', 'PresenceTest', 'SmartPolicyTest', 'EndpointCacheTest', 'ScanGateTest', 'FoundationTest', 'SceneSwitchTest', 'TuningTest', 'ScenarioTest') {
         $testSource = Join-Path $PSScriptRoot ($suite + '.cs')
         & $compiler /nologo /target:exe /platform:x64 /codepage:65001 /r:System.Web.Extensions.dll "/resource:$project\eq\presets.txt,DeskAudio.EQ.txt" "/resource:$project\eq\name-aliases.txt,DeskAudio.EQ.Aliases" "/resource:$project\eq\AutoEq-LICENSE.txt,DeskAudio.EQ.License" "/out:$tempExe" @sources $testSource
         if ($LASTEXITCODE -ne 0) { throw "Could not compile $suite." }

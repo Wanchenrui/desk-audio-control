@@ -14,6 +14,31 @@ internal static class SceneContext
     [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,System.Text.StringBuilder name,int length);
 
+    // Read service identity only. A shared host is not proof that an input is idle.
+    [StructLayout(LayoutKind.Sequential)]
+    struct ServiceStatus {
+        public uint Type, State, Controls, ExitCode, SpecificExitCode, Checkpoint, WaitHint, ProcessId, Flags;
+    }
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern IntPtr OpenSCManager(string machine,string database,uint access);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern IntPtr OpenService(IntPtr manager,string name,uint access);
+    [DllImport("advapi32.dll")] static extern bool QueryServiceStatusEx(IntPtr service,int level,out ServiceStatus status,int length,out int needed);
+    [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr handle);
+    static uint AudioServicePid()
+    {
+        IntPtr manager=OpenSCManager(null,null,1), service=IntPtr.Zero;
+        if (manager==IntPtr.Zero) return 0;
+        try {
+            service=OpenService(manager,"Audiosrv",4);
+            ServiceStatus status; int needed;
+            return service!=IntPtr.Zero && QueryServiceStatusEx(service,0,out status,Marshal.SizeOf(typeof(ServiceStatus)),out needed)
+                && status.State==4 ? status.ProcessId : 0;
+        } finally {
+            if (service!=IntPtr.Zero) CloseServiceHandle(service);
+            CloseServiceHandle(manager);
+        }
+    }
+
+    internal static IntPtr ForegroundWindow() { return GetForegroundWindow(); }
     // The privacy dashboard exposes use timestamps on supported Windows versions.
     // A missing usage record supplies no camera signal. Never open a capture stream.
     static bool CameraInUse(RegistryKey root)
@@ -46,15 +71,15 @@ internal static class SceneContext
         catch (System.ComponentModel.Win32Exception) { return null; }
     }
 
-    public static SceneSignals Read(IEnumerable<AudioItem> inputs,IEnumerable<AudioItem> outputs,string[] roles,bool ignoreOwnStreams = false,bool collectPeaks = false)
+    public static SceneSignals Read(IEnumerable<AudioItem> inputs,IEnumerable<AudioItem> outputs,string[] roles,bool ignoreOwnStreams = false,bool collectPeaks = false,string[] virtualInputs=null,string[] defaults=null)
     {
-        return ReadWithRetry(()=>ReadOnce(inputs,outputs,roles,ignoreOwnStreams,collectPeaks));
+        return ReadWithRetry(()=>ReadOnce(inputs,outputs,roles,ignoreOwnStreams,collectPeaks,virtualInputs,defaults));
     }
 
-    internal static SceneSignals ReadLive(Func<string[]> roles,bool ignoreOwnStreams)
+    internal static SceneSignals ReadLive(Func<string[]> roles,bool ignoreOwnStreams,string[] virtualInputs=null)
     {
         // Enumeration can fail with the same transient RPC errors as the session reads.
-        return ReadWithRetry(()=>ReadOnce(AudioCore.List(1),AudioCore.List(0),roles(),ignoreOwnStreams,false));
+        return ReadWithRetry(()=>ReadOnce(AudioCore.List(1),AudioCore.List(0),roles(),ignoreOwnStreams,false,virtualInputs,null));
     }
 
     internal static SceneSignals ReadWithRetry(Func<SceneSignals> observe)
@@ -73,7 +98,7 @@ internal static class SceneContext
     }
 
     static SceneSignals ReadOnce(IEnumerable<AudioItem> inputs,IEnumerable<AudioItem> outputs,string[] roles,
-        bool ignoreOwnStreams,bool collectPeaks)
+        bool ignoreOwnStreams,bool collectPeaks,string[] virtualInputs,string[] defaults)
     {
         var result=new SceneSignals { Hour=DateTime.Now.Hour };
         uint pid;
@@ -94,8 +119,14 @@ internal static class SceneContext
         uint self=GetCurrentProcessId();
         foreach (var p in inputs)
         {
-            if (ignoreOwnStreams) AudioCore.ActiveSessions(p.Id,owner=>{ if (owner!=self) result.Capturing=true; });
-            else result.Capturing=AudioCore.InUse(p.Id);
+            var owners=new List<uint>();
+            AudioCore.ActiveSessions(p.Id,owner=>{ if (!ignoreOwnStreams || owner!=self) owners.Add(owner); });
+            if (owners.Count==0) continue;
+            bool isVirtual=virtualInputs!=null && virtualInputs.Contains(p.Id,StringComparer.OrdinalIgnoreCase);
+            if (isVirtual && defaults==null) defaults=AudioCore.Defaults(1);
+            bool isDefault=defaults==null || defaults.Length!=3 || defaults.Any(id=>String.IsNullOrEmpty(id) || RouteTransaction.Equal(id,p.Id));
+            uint service=isVirtual && !isDefault ? AudioServicePid() : 0;
+            foreach (var owner in owners) result.NoteCapture(isVirtual,isDefault,owner,service,p.Name);
             if (result.Capturing) break;
         }
         var categories = new HashSet<string>();

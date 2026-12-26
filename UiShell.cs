@@ -75,7 +75,7 @@ internal sealed class NavRail : UiControl
     {
         int x = (int)(22 * k), w = Width - (int)(44 * k);
         Theme.Draw(g, label, Theme.Face(8f), new Rectangle(x, y, w, (int)(16 * k)), Theme.Muted, TextFormatFlags.Left);
-        Theme.Draw(g, String.IsNullOrEmpty(name) ? "无" : name, Theme.Face(9.5f), new Rectangle(x, y + (int)(17 * k), w, (int)(22 * k)), Theme.Ink, TextFormatFlags.Left);
+        Theme.Draw(g, String.IsNullOrEmpty(name) ? "无" : name, Theme.Face(9.5f), new Rectangle(x, y + (int)(17 * k), w, (int)(43 * k)), Theme.Ink, TextFormatFlags.Left | TextFormatFlags.WordBreak,false);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -107,9 +107,9 @@ internal sealed class NavRail : UiControl
             if (on && Ringed) Theme.Ring(g, new RectangleF(s.X - k, s.Y - k, s.Width + 2 * k, s.Height + 2 * k), 13 * k, k);
         }
 
-        int fy = Height - (int)(118 * k);
+        int fy = Height - (int)(158 * k);
         using (var line = new Pen(Theme.Border, k)) g.DrawLine(line, 20 * k, fy, Width - 20 * k, fy);
         Footer(g, "默认输出", outName, fy + (int)(14 * k), k);
-        Footer(g, "默认输入", inName, fy + (int)(64 * k), k);
+        Footer(g, "默认输入", inName, fy + (int)(83 * k), k);
     }
 }

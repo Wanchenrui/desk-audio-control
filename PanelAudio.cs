@@ -5,7 +5,7 @@ using System.Collections.Generic;
 // Windows boundary for discovery and role changes. The integration test substitutes audio hardware.
 internal class PanelAudio
 {
-    internal Action OutputWritesComplete;
+    internal Action OutputWritesComplete { get; set; }
     readonly AudioDiscovery.Cache discovery=new AudioDiscovery.Cache();
     public virtual List<SmartGroup> Scan() { return discovery.Read(null); }
     public virtual List<SmartGroup> ScanChanged(string[] changed) { return discovery.Read(changed); }
@@ -14,14 +14,18 @@ internal class PanelAudio
     public virtual string[] Inputs() { return AudioCore.Defaults(1); }
     public virtual void RouteOutputs(string[] targets,string[] expected) { AudioCore.RouteRoles(targets,0,expected,OutputWritesComplete); }
     public virtual void RouteInputs(string[] targets,string[] expected) { AudioCore.RouteRoles(targets,1,expected); }
-    public virtual SceneSignals Context(List<SmartGroup> groups,string[] roles)
+    volatile string[] virtualInputs;
+    public virtual SceneSignals Context(List<SmartGroup> groups,string[] roles,string[] inputRoles=null)
     {
-        return SceneContext.Read(groups.SelectMany(g => g.Inputs),groups.SelectMany(g => g.Outputs),roles,true,true);
+        var ids=groups.Where(g=>g.Virtual).SelectMany(g=>g.Inputs).Select(p=>p.Id).ToArray();
+        virtualInputs=ids;
+        return SceneContext.Read(groups.SelectMany(g => g.Inputs),groups.SelectMany(g => g.Outputs),roles,true,true,ids,inputRoles);
     }
     public virtual GainPoint[] GainPoints(string id) { return AudioCore.GainPoints(id); }
     public virtual int Level(string id) { return AudioCore.Volume(id); }
     public virtual void SetLevel(string id,int value) { AudioCore.SetVolume(id,value); }
     public virtual bool Muted(string id) { return AudioCore.Muted(id); }
+    public virtual void SetMuted(string id,bool value) { AudioCore.SetMute(id,value); }
     public virtual float Peak(string id) { return AudioCore.Peak(id); }
     public virtual string TuningGuard()
     {
@@ -29,7 +33,7 @@ internal class PanelAudio
     }
     public virtual SwitchGuard RouteGuard(string[] roles)
     {
-        return SwitchGuard.Evaluate(SceneContext.ReadLive(()=>roles,false));
+        return SwitchGuard.Evaluate(SceneContext.ReadLive(()=>roles,false,virtualInputs));
     }
 
     public void RoutePair(string[] outputs,string[] before,string[] inputs,string[] beforeInputs)
@@ -38,13 +42,30 @@ internal class PanelAudio
             throw new InvalidOperationException("默认输出已经变化");
         if (inputs == null) { RouteOutputs(outputs,before); return; }
         RouteInputs(inputs,beforeInputs);
-        try { RouteOutputs(outputs,before); }
+        bool routed=false;
+        try {
+            RouteOutputs(outputs,before);
+            routed=true;
+            if (!Inputs().SequenceEqual(inputs,StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException("切换时话筒角色已被其他程序修改");
+        }
         catch (Exception failure)
         {
-            try { RouteInputs(beforeInputs,inputs); }
-            catch (Exception rollback) { throw new InvalidOperationException("输出切换失败，原话筒角色未能完整恢复",new AggregateException(failure,rollback)); }
+            var failures=new List<Exception> { failure };
+            if (routed) {
+                try { RestoreOwned(Outputs(),outputs,before,RouteOutputs); }
+                catch (Exception rollback) { failures.Add(rollback); }
+            }
+            try { RestoreOwned(Inputs(),inputs,beforeInputs,RouteInputs); }
+            catch (Exception rollback) { failures.Add(rollback); }
+            if (failures.Count>1) throw new InvalidOperationException("配对切换失败，部分角色未能恢复",new AggregateException(failures));
             throw;
         }
+    }
+    static void RestoreOwned(string[] current,string[] applied,string[] before,Action<string[],string[]> restore)
+    {
+        var targets=current.Select((id,i)=>RouteTransaction.Equal(id,applied[i]) ? before[i] : id).ToArray();
+        if (!targets.SequenceEqual(current,StringComparer.OrdinalIgnoreCase)) restore(targets,current);
     }
 
     public void Restore(DecisionRecord action)

@@ -52,6 +52,9 @@ internal static class FoundationTest
         observed.CanRestore = true;
         string[] roles = { "console", "music", "call" };
         Action<int,string> set = (i,v) => roles[i] = v;
+        bool invalidFlow=false;
+        try { AudioCore.Defaults(-1); } catch(ArgumentOutOfRangeException) { invalidFlow=true; }
+        Check(invalidFlow,"batch default lookup validates flow before opening the enumerator");
         bool writesObserved = false;
         RouteTransaction.Apply((string[])roles.Clone(), i => roles[i], set, null, () => writesObserved = true);
         Check(writesObserved,"measure completed role writes before readback");
@@ -68,6 +71,23 @@ internal static class FoundationTest
         catch (IOException) { failed = true; }
         Check(failed && roles.SequenceEqual(original), "partial writes roll back");
 
+        for (int failure=0;failure<3;failure++)
+        {
+            string[] race={"A","B","C"};
+            bool conflict=false;
+            try {
+                RouteTransaction.Apply(new[]{"X","X","X"},i=>race[i],(i,v)=>{
+                    if(i==0 && v=="X" && failure==0) race[1]="external";
+                    if(i==1 && v=="X" && failure!=0) {
+                        race[0]="external";
+                        if(failure==1) throw new IOException("second role failed");
+                    }
+                    race[i]=v;
+                },new[]{"A","B","C"});
+            } catch (Exception) { conflict=true; }
+            Check(conflict && race.SequenceEqual(failure==0 ? new[]{"A","external","C"} : new[]{"external","B","C"}),
+                "a competing writer keeps its role during commit and rollback "+failure);
+        }
         string folder = Path.Combine(Path.GetTempPath(), "DeskAudio.Foundation." + Guid.NewGuid().ToString("N"));
         try
         {
@@ -110,10 +130,21 @@ internal static class FoundationTest
             decision.Target = "usb";
             log.Add(decision);
             Check(new DecisionJournal(folder).LatestUndo().Id == decision.Id, "undo survives restart");
+            var snapshot=log.Records()[0];
+            snapshot.Before[1]="user"; snapshot.Evidence.Quiet=true;
+            Check(log.LatestUndo().Before[1]!="user" && !log.LatestUndo().Evidence.Quiet,"detached readers cannot mutate cached evidence");
             var undo = DecisionRecord.Create("Hotkey", "USB", "restore roles", "undone");
             undo.Related = decision.Id;
             log.Add(undo);
             Check(log.LatestUndo() == null, "undo is consumed once");
+            var otherJournal=new DecisionJournal(folder);
+            var olderCount=otherJournal.Records().Count;
+            log.Add(DecisionRecord.Create("test","A","merge","manual"));
+            otherJournal.Add(DecisionRecord.Create("test","B","merge","manual"));
+            Check(log.Records().Count==olderCount+2,"interleaved writers cannot use stale cached history");
+            otherJournal.Clear();
+            Check(log.Records().Count==0,"external clear invalidates the cached history");
+            log.Add(decision); log.Add(undo);
             string backup = Path.Combine(folder,"export.json");
             log.Export(backup);
             log.Clear();
@@ -122,6 +153,34 @@ internal static class FoundationTest
             Check(log.Records().Count == 2 && log.LatestUndo() == null, "imported history is informational");
             log.Import(backup);
             Check(log.Records().Count == 2, "repeat import is idempotent");
+            log.Clear();
+            var escaped=DecisionRecord.Create("test","引号 \\\" , } , { [ ]\n","中\\文\\\"},{","manual");
+            escaped.Evidence=new SwitchEvidence { Ranked=new[]{new RouteCandidate { Name="\\\"}],{,}{",Id="x" }} };
+            log.Add(escaped);
+            var reload=new DecisionJournal(folder);
+            reload.Warm();
+            reload.Add(DecisionRecord.Create("test","tail","end","manual"));
+            var roundtrip=new DecisionJournal(folder).Records();
+            Check(roundtrip.Count==2 && roundtrip[0].Reason==escaped.Reason &&
+                roundtrip[0].Evidence.Ranked[0].Name==escaped.Evidence.Ranked[0].Name,"cached row boundaries honor escaped quotes and nested objects");
+            var sameTime=Enumerable.Range(0,1500).Select(i=>DecisionRecord.Create("test","row","","manual")).ToList();
+            var sameStamp=new DateTime(DateTime.UtcNow.Ticks/10000*10000, DateTimeKind.Utc);
+            foreach(var r in sameTime) r.Utc=sameStamp;
+            JsonFile.Save(Path.Combine(folder,"decisions.json"),new DecisionJournal.Document { Version=1,Entries=sameTime });
+            decision.Utc=sameStamp; decision.ObservedSeconds=0; log.Add(decision);
+            log.ConfirmStay(decision.Id,29);
+            Check(log.LatestUndo().ObservedSeconds==0,"no early retention");
+            log.ConfirmStay(decision.Id,30);
+            Check(new DecisionJournal(folder).LatestUndo().ObservedSeconds==30,"retention updates survive restart and preserve undo");
+            Check(log.Records().Count==1500 && log.LatestUndo().Id==decision.Id,"same-ms intent survives the 1500-row cap");
+            var adjacent=DecisionRecord.Create("batch","port","connected","connected");
+            var prepared=DecisionRecord.Create("batch","port","ready","prepared");
+            prepared.Before=original; prepared.Target="usb"; prepared.Timing=new RouteTiming();
+            log.AddRange(new[]{adjacent,prepared});
+            prepared.Timing.ReadbackMs=55;
+            var afterBatch=new DecisionJournal(folder).Records();
+            Check(afterBatch[1498].Id==adjacent.Id && afterBatch.Last().Id==prepared.Id &&
+                !afterBatch.Last().Timing.ReadbackMs.HasValue,"batch contains immutable intent after activity at cap");
             var expired = DecisionRecord.Create("Poll","","old","skipped");
             expired.Utc = DateTime.UtcNow.AddDays(-31);
             log.Add(expired);

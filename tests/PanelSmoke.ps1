@@ -7,16 +7,13 @@ try {
     [void][IO.Directory]::CreateDirectory($work)
     $sources = foreach ($item in Get-ChildItem -LiteralPath $project -Filter '*.cs') {
         $source = [IO.File]::ReadAllText($item.FullName)
-        # Isolate file persistence and hotkey ownership. Keep the shipping scan loop, UI and routing decisions.
+        # Isolate persistence. The test constructor leaves global hotkeys unregistered.
         if ($item.Name -eq 'SettingsFile.cs') {
             $source = $source.Replace('Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskAudioControl")',
                 'Environment.GetEnvironmentVariable("DESKAUDIO_SMOKE_DIR")')
         }
         if ($item.Name -eq 'SmartDesk.cs') {
             $source = $source.Replace('Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),Name)', 'AppConfig.Folder')
-        }
-        if ($item.Name -eq 'AudioPanel.cs') {
-            $source = $source -replace 'RegisterHotKey\(window, [123], 0x4003, \(uint\)Keys.F[789]\)', 'false'
         }
         $copy = Join-Path $work $item.Name
         [IO.File]::WriteAllText($copy,$source)

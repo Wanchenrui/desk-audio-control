@@ -22,6 +22,7 @@ internal sealed partial class AudioPanel
         expectedOutputs = last.Before;
         if (last.InputBefore != null) { expectedInputs = last.InputBefore; defaultIn = expectedInputs[1]; }
         pendingRoute = null;
+        awaitingStay=null;
         result.Scene = last.Scene; result.DeviceKey = last.DeviceKey; result.Related = last.Id;
         journal.Add(result);
         RollbackLevel(last.Target,last.Result=="prepared" ? last.Id : last.Related);
@@ -33,12 +34,13 @@ internal sealed partial class AudioPanel
     {
         if (RouteOverlay.FullScreen())
         {
-            tray.ShowBalloonTip(1200,"桌面音频",name + (canUndo ? " · Ctrl + Alt + F9 撤销" : ""),ToolTipIcon.Info);
+            string undo=undoKey==Keys.None ? "从托盘菜单撤销" : UndoShortcut+" 撤销";
+            tray.ShowBalloonTip(canUndo ? 5000 : 1200,"桌面音频",name + (canUndo ? " · "+undo : ""),ToolTipIcon.Info);
             return;
         }
         if (overlay != null) overlay.Dispose();
         int volume = -1;
-        try { volume = AudioCore.Volume(endpoint); } catch (Exception) { }
+        try { volume = audio.Level(endpoint); } catch (Exception) { }
         overlay = new RouteOverlay(name,volume,canUndo ? (Action)(() => Act(() => UndoRoute("屏幕提示"))) : null);
         overlay.Display();
     }
@@ -78,6 +80,7 @@ internal sealed partial class AudioPanel
             case "input": return "输入变化";
             case "anomaly": return "设备异常";
             case "prepared": return "准备切换";
+            case "role": return "角色变化";
             case "applied": return "已自动切换";
             case "manual": return "手动切换";
             case "skipped": return "保留原设备";
@@ -92,7 +95,7 @@ internal sealed partial class AudioPanel
     {
         using (var dialog = new Form { Text = "活动时间线", Font = Theme.Face(9f), ForeColor = Theme.Ink,
             BackColor = Theme.Window, StartPosition = FormStartPosition.CenterScreen,
-            Size = new Size(P(940),P(420)), MinimumSize = new Size(P(580),P(300)) })
+            Size = new Size(P(1040),P(510)), MinimumSize = new Size(P(580),P(300)) })
         {
             var list = new ListView { View = View.Details, FullRowSelect = true, Dock = DockStyle.Fill,
                 AccessibleName = "最近 30 天的活动时间线", ShowItemToolTips = true, HideSelection = false, BackColor = Theme.Surface, ForeColor = Theme.Ink };
@@ -114,23 +117,30 @@ internal sealed partial class AudioPanel
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
             };
             list.Columns.Add("时间",P(122)); list.Columns.Add("场景",P(60)); list.Columns.Add("结果",P(125)); list.Columns.Add("候选设备",P(150));
-            list.Columns.Add("原因",P(228)); list.Columns.Add("触发源",P(105)); list.Columns.Add("耗时",P(70));
+            list.Columns.Add("原因",P(228)); list.Columns.Add("触发源",P(105)); list.Columns.Add("决策 / 回读",P(106));
             var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = P(50), Padding = new Padding(P(5)) };
             var totals = new Label { Dock = DockStyle.Top, Height = P(36), Padding = new Padding(P(8)), ForeColor = Theme.Muted };
             Action refresh = delegate {
                 var records = journal.Records();
-                var week = records.Where(r => !r.Imported && r.Result == "applied" && r.Utc.ToUniversalTime() >= DateTime.UtcNow.AddDays(-7))
-                    .Select(r => r.Id).ToList();
-                var corrected = records.Where(r => !r.Imported && (r.Result == "undone" || r.Result == "corrected"))
-                    .Select(r => r.Related).Intersect(week).Count();
-                totals.Text = "近 7 天执行 " + week.Count + " 次，撤销或改选 " + corrected + " 次";
+                var history=new ChoiceHistory(records,DateTime.UtcNow);
+                var week=history.Rows.Where(r=>r.Utc.ToUniversalTime()>=history.Now.AddDays(-7)).ToList();
+                var auto=week.Where(ChoiceHistory.Automatic).ToList();
+                int corrected=auto.Count(history.Corrected);
+                int kept=auto.Count(r=>history.Settled(r) && !history.Corrected(r));
+                int confirms=week.Count(r=>r.Result=="applied" && !ChoiceHistory.Automatic(r));
+                int protectedCount=week.Count(r=>r.Result=="skipped" && r.ReasonCode=="capture");
+                totals.Text="近 7 天    自动 "+auto.Count+"    确认执行 "+confirms+"    录音保护 "+protectedCount+
+                    (auto.Count==0 ? "    暂无自动切换样本" : "    保留满 30 秒且未改选 "+kept+"    撤销或改选 "+corrected);
                 string selected = list.SelectedItems.Count == 0 ? null : ((DecisionRecord)list.SelectedItems[0].Tag).Id;
                 list.BeginUpdate();
                 try {
                 list.Items.Clear();
                 foreach (var r in Enumerable.Reverse(records))
                     list.Items.Add(new ListViewItem(new[] { r.Utc.ToLocalTime().ToString("MM-dd HH:mm:ss"),
-                        r.Scene ?? "",Outcome(r.Result),r.Candidates,r.Reason,SourceName(r.Source),r.LatencyMs.HasValue ? r.LatencyMs + " ms" : "" }) { Tag = r, ToolTipText = r.Reason }).Selected = r.Id == selected;
+                        r.Scene ?? "",r.Result=="applied" && !ChoiceHistory.Automatic(r) ? "确认执行" : Outcome(r.Result),
+                        r.Candidates,r.Reason,SourceName(r.Source),r.Timing!=null ?
+                        r.Timing.DecisionMs+" / "+(r.Timing.ReadbackMs.HasValue ? r.Timing.ReadbackMs+" ms" : "—") :
+                        r.LatencyMs.HasValue ? r.LatencyMs+" ms" : "" }) { Tag = r, ToolTipText = r.Reason }).Selected = r.Id == selected;
                 } finally { list.EndUpdate(); }
             };
             Action<string,Action> add = (label, action) => {
@@ -143,10 +153,12 @@ internal sealed partial class AudioPanel
             };
             add("撤销自动切换", () => UndoRoute("决策记录"));
             add("查看 / 回放原因", delegate {
-                if (list.SelectedItems.Count == 0) throw new InvalidOperationException("请先选择一条自动切换记录。");
+                if (list.SelectedItems.Count == 0) throw new InvalidOperationException("请先选择一条活动记录。");
                 var record = list.SelectedItems[0].Tag as DecisionRecord;
-                if (record.Evidence == null) { MessageBox.Show(dialog,record.Reason,"事件详情"); return; }
-                string replay = record.Evidence.Explain();
+                string stay=record.ObservedSeconds.HasValue ? (record.ObservedSeconds>=30 ?
+                    "\n已在 "+record.ObservedSeconds+" 秒后再次确认默认输出" : "\n尚无满 30 秒的复核记录") : "";
+                if (record.Evidence==null) { MessageBox.Show(dialog,record.Reason+stay,"事件详情"); return; }
+                string replay = record.Evidence.Explain()+stay;
                 if (record.Evidence.Ranked != null)
                 {
                     var e = record.Evidence;
@@ -159,7 +171,7 @@ internal sealed partial class AudioPanel
                         var incumbent=e.Ranked.FirstOrDefault(p=>p!=null && Same(p.Id,e.DefaultOutput));
                         if (best!=null && !Same(best.Id,e.DefaultOutput)) {
                             int lead=best.Score(e)-(incumbent==null ? 0 : incumbent.Score(e));
-                            replay+="\n相对当前输出的模型概率 "+RouteFeedback.Probability(lead).ToString("P0")+
+                            replay+="\n相对当前输出领先 "+lead+" 分，所需优势 "+(4+(100-e.Sensitivity)/4)+" 分"+
                                 " · 胜出设备保留 "+best.Kept+" 次，纠正 "+best.Corrected+" 次，反馈修正 "+best.FeedbackOffset+" 分";
                         }
                         if (e.PresenceEvidence!=null) replay+="\n"+String.Join("\n",e.PresenceEvidence);

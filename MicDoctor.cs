@@ -7,7 +7,7 @@ internal sealed class MicReport
     public double SpeechDb, NoiseDb, PeakDb, EchoCorrelation;
     public bool Silent, Low, Clipping, Noisy, EchoAssessed, EchoRisk;
     public bool NoSpeech, QuietContaminated, Rumble, Hiss, NarrowBand;
-    public int HumHz, ToneHz, VoiceBlocks, CleanQuietBlocks, EchoDelayMs;
+    public int HumHz, ToneHz, SteadyToneHz, VoiceBlocks, CleanQuietBlocks, EchoDelayMs;
     public double GainDb { get { return MicAdvisor.Adjustment(this); } }
     public int GainChange
     {
@@ -20,10 +20,11 @@ internal sealed class MicReport
         var lines=new List<string>();
         lines.Add(String.Format("说话 {0:F1} dBFS　安静 {1:F1} dBFS　峰值 {2:F1} dBFS",SpeechDb,NoiseDb,PeakDb));
         if (Silent) lines.Add("几乎无输入。请检查静音、端口和连接后重测。");
+        else if (SteadyToneHz!=0) lines.Add("说话段主要是持续单音，约 "+SteadyToneHz+" Hz。请关闭测试音后再说话。");
         else if (NoSpeech) lines.Add("说话段未检测到足够语音，请重新检查。");
         else if (Low) lines.Add(GainDb>0 ? "说话电平偏低。可靠近话筒或提高输入音量后重测。" :
             "说话电平偏低。可先靠近话筒，排查下列干扰后重测。");
-        if (Clipping) lines.Add("多次采样触及数字满幅，削波风险高。请降低输入音量。");
+        if (Clipping) lines.Add("检测到满幅或持续平顶信号，削波风险高。请降低输入音量。");
         if (QuietContaminated) lines.Add("安静段混入了疑似语音，请保持安静后重测。");
         if (Rumble && HumHz==0) lines.Add("安静段以低频隆隆声为主，请检查桌面振动或风声。");
         if (Hiss) lines.Add("安静段有持续高频嘶声。");
@@ -52,7 +53,9 @@ internal sealed class MicAnalysis
     static readonly double[][] cos=Basis(true), sin=Basis(false);
     double windowEnergy,maxPeak;
     readonly List<int> tones=new List<int>();
+    readonly List<int> narrowTones=new List<int>();
     int clipped;
+    bool flatTop;
     readonly MicSpectrum spectrum=new MicSpectrum();
     readonly List<double[]> bands=new List<double[]>();
     readonly List<double> crossings=new List<double>();
@@ -121,12 +124,14 @@ internal sealed class MicAnalysis
     public void Add(short[] data,float playback)
     {
         if (data.Length!=Block || Complete) throw new ArgumentException("无效的采样块");
-        int block=mic.Count;
+        int block=mic.Count, plateau=1;
         double power=0;
         for (int i=0;i<Block;i++) {
             double x=data[i]/32768.0;
             power+=x*x; maxPeak=Math.Max(maxPeak,Math.Abs(x));
             if (Math.Abs(x)>=.995) clipped++;
+            plateau=i>0 && Math.Abs(x)>=.97 && data[i]==data[i-1] ? plateau+1 : 1;
+            if (plateau>=8) flatTop=true;
             if (block>=QuietBlocks) continue;
             int at=(block*Block+i)%(Rate/2);
             for (int f=0;f<MainsBins.Length;f++) { lineReal[f]+=x*cos[f][at]; lineImag[f]+=x*sin[f][at]; }
@@ -140,6 +145,7 @@ internal sealed class MicAnalysis
         crossings.Add(changes/(double)Block);
         bands.Add(spectrum.Energy(data));
         tones.Add(spectrum.ToneHz);
+        narrowTones.Add(spectrum.NarrowToneHz);
         mic.Add(Math.Sqrt(power/Block)); render.Add(playback);
     }
     static double Db(double amplitude) { return 20*Math.Log10(Math.Max(.00001,amplitude)); }
@@ -155,6 +161,16 @@ internal sealed class MicAnalysis
         double noise=clean.Length==0 ? floor : Math.Sqrt(clean.Average(i=>mic[i]*mic[i]));
         var voices=Enumerable.Range(quietEnd,TotalBlocks-QuietBlocks)
             .Where(i=>SpeechShape(i) && mic[i]>Math.Max(.0004,noise*1.6)).ToArray();
+        // Require concentration, fixed pitch AND stable envelope across the speech interval.
+        if (voices.Length>=12) {
+            var tonesInVoice=voices.Select(i=>narrowTones[i]).OrderBy(hz=>hz).ToArray();
+            int median=tonesInVoice[tonesInVoice.Length/2];
+            if (median>0 && tonesInVoice.Count(hz=>Math.Abs(hz-median)<=20)>=.85*voices.Length &&
+                voices.Max(i=>mic[i])<=1.12*voices.Min(i=>mic[i])) {
+                result.SteadyToneHz=median;
+                voices=new int[0];
+            }
+        }
         result.VoiceBlocks=voices.Length; result.NoSpeech=voices.Length<4;
         double voice=0;
         if (!result.NoSpeech) {
@@ -165,7 +181,7 @@ internal sealed class MicAnalysis
         }
         result.NoiseDb=Db(noise); result.SpeechDb=Db(voice); result.PeakDb=Db(maxPeak);
         result.Silent=result.PeakDb < -70; result.Low=!result.NoSpeech && result.SpeechDb < -32;
-        result.Clipping=clipped>=3; result.Noisy=!result.QuietContaminated && result.NoiseDb > -42;
+        result.Clipping=clipped>=3 || flatTop; result.Noisy=!result.QuietContaminated && result.NoiseDb > -42;
         if (clean.Length>=10 && result.Noisy) {
             result.Rumble=clean.Average(i=>Share(i,0,115))>.65;
             result.Hiss=clean.Average(i=>Share(i,5000,20000))>.55;

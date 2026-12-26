@@ -75,6 +75,11 @@ public static class ScanGateTest
         g.End();
         Check(!g.Pending && !g.TryBegin(20000), "a consumed poll creates no extra scan");
 
+        g=new ScanGate(180,850);
+        g.Request(100,240); g.Request(110,100); g.Refresh(120);
+        Check(g.Delay(130)==210 && !g.TryBegin(339) && g.TryBegin(340),"short default events cannot shorten an unfinished property burst");
+        g.End(); g.Request(400,180); g.Request(1200,240);
+        Check(g.TryBegin(1250),"mixed bursts have an absolute ceiling");
         var eager = new ScanGate(0, 0);
         eager.Request(10);
         Check(eager.TryBegin(10), "a zero quiet period starts at once");

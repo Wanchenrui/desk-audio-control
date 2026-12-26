@@ -71,14 +71,18 @@ internal static class LevelPlanner
         foreach (var s in samples.OrderBy(value)) { sum+=Weight(s,now); if (sum>=threshold) return value(s); }
         return samples.Max(value);
     }
-    static ComfortSample[] Filter(ComfortSample[] samples,bool night,DateTime now)
+    internal static ComfortSample[] Filter(ComfortSample[] samples,bool night,DateTime now)
     {
         var local=samples.Where(s=>(!s.Night.HasValue || s.Night==night) &&
-            (!s.Utc.HasValue || (now-s.Utc.Value.ToUniversalTime()).TotalDays<=90)).ToArray();
+            (!s.Utc.HasValue || (s.Utc.Value.ToUniversalTime()<=now && (now-s.Utc.Value.ToUniversalTime()).TotalDays<=90))).ToArray();
         if (local.Length<MinimumSamples) return local;
         double median=Quantile(local,s=>s.Level,.5,now);
         double mad=Quantile(local,s=>Math.Abs(s.Level-median),.5,now);
         return local.Where(s=>Math.Abs(s.Level-median)<=Math.Max(5,3*mad)).ToArray();
+    }
+    internal static int HeadphoneLimit(ComfortSample[] active,DateTime now,int requested)
+    {
+        return Math.Min(requested,active.Length<MinimumSamples ? 35 : (int)Quantile(active,s=>s.Level,.85,now));
     }
     internal static LevelPlan Plan(int source,int current,GainPoint[] sourceCurve,GainPoint[] targetCurve,
         ComfortSample[] sourceHistory,ComfortSample[] targetHistory,bool phones,bool night,DateTime now,int userCeiling=60)
@@ -86,7 +90,7 @@ internal static class LevelPlanner
         var from=Filter(sourceHistory,night,now); var to=Filter(targetHistory,night,now);
         var a=Observed(sourceCurve,sourceHistory); var b=Observed(targetCurve,targetHistory);
         bool cold=from.Length<MinimumSamples || to.Length<MinimumSamples;
-        int cap=phones ? Math.Min(userCeiling,to.Length<MinimumSamples ? 35 : (int)Quantile(to,s=>s.Level,.85,now)) : 100;
+        int cap=phones ? HeadphoneLimit(to,now,userCeiling) : 100;
         int target=current;
         string reason="样本不足，保留或降低当前音量";
         if (!cold && a!=null && b!=null) {

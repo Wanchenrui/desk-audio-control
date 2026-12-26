@@ -8,6 +8,16 @@ internal sealed class SceneSignals
     public string Foreground,ReadError;
     public bool Capturing, Camera, Communicating, SharedBusy, Away, Unknown, ControlForeground;
     public int Sessions, Hour;
+    public bool VirtualBackground { get; private set; }
+    public string CaptureLabel { get; private set; }
+
+    public void NoteCapture(bool isVirtual,bool isDefault,uint owner,uint servicePid,string label)
+    {
+        if (Capturing) return;
+        CaptureLabel=label;
+        VirtualBackground=isVirtual && !isDefault && owner!=0 && owner==servicePid;
+        Capturing=!VirtualBackground;
+    }
     public readonly HashSet<string> Audible=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     public string Classify()
@@ -43,6 +53,7 @@ internal sealed class SceneTracker
         if (confirmMs<0 || dwellMs<0) throw new ArgumentOutOfRangeException();
         this.confirmMs=confirmMs; this.dwellMs=dwellMs;
     }
+    internal long NextCheck { get { return pending==null ? Int64.MaxValue : Math.Max(pendingSince+confirmMs,entered+dwellMs); } }
     public bool Observe(string scene,long now)
     {
         if (Current == null) { Current = scene; entered = now; return false; }
@@ -71,6 +82,7 @@ internal sealed class RouteCandidate
     public int Preference { get; set; }
     public int Level { get; set; }
 
+    internal RouteCandidate Copy() { return (RouteCandidate)MemberwiseClone(); }
     public int SceneFit(string scene)
     {
         if (scene == "夜间" || scene == "专注" || scene == "游戏") return Headphones ? 22 : 0;
@@ -92,11 +104,13 @@ internal sealed class RouteTrust
 
     public static RouteTrust From(IEnumerable<DecisionRecord> rows,string device,string scene,DateTime now)
     {
-        now=now.ToUniversalTime();
-        var history=rows.Where(r=>!r.Imported && r.DeviceKey==device && r.Scene==scene && r.Utc.ToUniversalTime()<=now)
-            .OrderBy(r=>r.Utc.ToUniversalTime()).ToList();
-        var corrections = history.Where(r => (r.Result == "undone" || r.Result == "corrected") && r.Related != null)
-            .ToLookup(r => r.Related);
+        return From(new ChoiceHistory(rows,now),device,scene);
+    }
+    public static RouteTrust From(ChoiceHistory choices,string device,string scene)
+    {
+        var now=choices.Now;
+        var history=choices.Rows.Where(r=>r.DeviceKey==device && r.Scene==scene).ToList();
+        var penalties=new HashSet<string>();
         var trust = new RouteTrust();
         double preference=0;
         DateTime previous=history.Count==0 ? now : history[0].Utc.ToUniversalTime();
@@ -107,14 +121,15 @@ internal sealed class RouteTrust
             previous=time;
             if (r.Result == "undone" || r.Result == "corrected")
             {
+                if (r.Related!=null && !penalties.Add(r.Related)) continue;
                 trust.Level = Math.Max(0,trust.Level - 1); trust.Streak = 0;
                 preference=Math.Max(-24,preference-12);
             }
-            else if ((r.Result == "applied" || r.Result == "manual") &&
-                !corrections[r.Id].Any(c => c.Utc.ToUniversalTime()>=time && (c.Utc.ToUniversalTime()-time).TotalSeconds<30) &&
-                now-time >= TimeSpan.FromSeconds(30))
+            else if (choices.Settled(r))
             {
-                preference=Math.Min(24,preference+(r.Result=="manual" ? 8 : 3));
+                bool automatic=ChoiceHistory.Automatic(r);
+                preference=Math.Min(24,preference+(automatic ? 3 : 8));
+                if (!automatic) continue;
                 if (++trust.Streak >= 3) { trust.Level = Math.Min(3,trust.Level + 1); trust.Streak = 0; }
             }
         }

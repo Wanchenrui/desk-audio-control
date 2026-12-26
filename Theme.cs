@@ -40,8 +40,8 @@ internal static class Theme
             Good = C(70,200,120); Warn = C(240,180,50); Bad = C(240,104,104); Track = C(66,76,82);
         } else {
             Window = C(243,246,247); Surface = C(255,255,255); SurfaceHi = C(237,242,243); Border = C(220,228,230);
-            Ink = C(24,41,51); Muted = C(94,114,125); Accent = C(0,110,102); AccentSoft = C(221,243,240); OnAccent = C(255,255,255);
-            Good = C(30,158,88); Warn = C(222,152,12); Bad = C(212,62,62); Track = C(211,222,225);
+            Ink = C(24,41,51); Muted = C(79,100,112); Accent = C(0,110,102); AccentSoft = C(221,243,240); OnAccent = C(255,255,255);
+            Good = C(13,119,74); Warn = C(149,87,5); Bad = C(182,48,48); Track = C(211,222,225);
         }
     }
 

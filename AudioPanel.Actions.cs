@@ -20,21 +20,25 @@ internal sealed partial class AudioPanel
     void SetDefault(AudioItem p)
     {
         if (p == null) return;
+        string previous=defaultOut;
         if (p.Flow==0) {
             var before=audio.Outputs();
+            previous=before[1];
             string owner=Guid.NewGuid().ToString("N");
-            VolumeChange change=tuneEnabled && !audio.RouteGuard(before).Blocked ? PrepareLanding(p.Id,before[1],owner,true) : null;
+            var guard=audio.RouteGuard(before);
+            VolumeChange change=tuneEnabled && !guard.Blocked && guard.Code!="virtual_monitor" ? PrepareLanding(p.Id,before[1],owner,true) : null;
+            if (change==null && !CheckUnattenuated(p.Id,before,guard.Reason,true)) {
+                Notify("已取消切换，设备和音量保持不变"); return;
+            }
             try {
-                if (before.Any(String.IsNullOrEmpty)) AudioCore.Route(p.Id,0);
-                else audio.RouteOutputs(Three(p.Id),before);
+                audio.RouteOutputs(Three(p.Id),before);
             } catch { AbortLanding(change,before); throw; }
             BeginFade(change);
-        } else AudioCore.Route(p.Id,p.Flow);
+        } else audio.RouteInputs(Three(p.Id),audio.Inputs());
         actionRevision++;
         quietUntil = clock.ElapsedMilliseconds + 30000;
         if (p.Flow == 0)
         {
-            string previous = defaultOut;
             defaultOut = p.Id;
             expectedOutputs = Three(p.Id);
             try { RecordChoice("手动",p.Id,previous); } catch (Exception e) { Fail("切换成功，记录写入失败。 " + e.Message); }
@@ -46,14 +50,15 @@ internal sealed partial class AudioPanel
     void Toggle(AudioItem p)
     {
         if (p == null) return;
-        bool b = !AudioCore.Muted(p.Id);
+        bool b = !audio.Muted(p.Id);
         quietUntil = clock.ElapsedMilliseconds + 30000;
-        AudioCore.SetMute(p.Id, b);
+        audio.SetMuted(p.Id,b);
+        if (audio.Muted(p.Id)!=b) throw new InvalidOperationException("设备未应用静音设置");
         Notify(p.Name + (b ? " 已静音" : " 已取消静音"));
     }
     void ToggleDefaultMic()
     {
-        string id = AudioCore.Default(1, 1);
+        string id = audio.Default(1, 1);
         if (id == null) throw new InvalidOperationException("未找到默认录音设备。");
         Toggle(new AudioItem { Id = id, Flow = 1, Name = "默认话筒" });
     }

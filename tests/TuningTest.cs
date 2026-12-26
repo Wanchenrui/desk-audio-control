@@ -66,7 +66,7 @@ internal static class TuningTest
 
         var silent=Analyze(0,0,0,false);
         Check(silent.Silent && silent.GainChange==0,"silence never increases gain");
-        Check(Analyze(.002,.015,0,false).Low,"low voice");
+        Check(Analyze(.002,.015,0,false).SteadyToneHz!=0,"constant 400 Hz is a tone");
         Check(Analyze(.002,1.6,0,false).Clipping,"clipped voice");
         Check(Analyze(.09,.22,0,false).Noisy,"noisy quiet phase");
         Check(Analyze(.06,.18,50,false).HumHz==50,"50 Hz hum");
@@ -101,9 +101,21 @@ internal static class TuningTest
         Check(AnalyzeFrames((n,t)=>.08*Math.Sin(2*Math.PI*9000*t)).Hiss,"high-frequency noise");
         Check(AnalyzeFrames((n,t)=>n<30 ? 0 : .08*Math.Sin(2*Math.PI*400*t)+.05*Math.Sin(2*Math.PI*2200*t)).NarrowBand,
             "voice band with absent upper frequencies");
+        foreach(int hz in new[]{250,440,1000,2000,3000}) {
+            var whistle=AnalyzeFrames((n,t)=>n<30 ? 0 : .02*Math.Sin(2*Math.PI*hz*t));
+            Check(whistle.NoSpeech && whistle.GainDb==0 && whistle.VoiceBlocks==0,"stationary whistle in speech period "+hz);
+        }
+        var plateau=AnalyzeFrames((n,t)=>n<30 ? 0 : Math.Min(.98,1.25*Math.Abs(Math.Sin(2*Math.PI*200*t))));
+        Check(plateau.Clipping && plateau.GainDb<0,"near-rail flat top");
+        var modulated=AnalyzeFrames((n,t)=>n<30 ? 0 : .02*(.7+.25*Math.Sin(n*.3))*
+            (Math.Sin(2*Math.PI*220*t)+.6*Math.Sin(2*Math.PI*660*t)+.45*Math.Sin(2*Math.PI*1700*t)));
+        Check(modulated.Low && modulated.GainDb>0 && modulated.VoiceBlocks>=15,"low, varying harmonic input remains diagnosable");
         var catalog=EqPreset.Load();
         var hd=EqPreset.Match(catalog,"耳机 (Sennheiser HD 600 Stereo)");
         Check(hd!=null && hd.Model=="Sennheiser HD 600","measured model match");
+        Check(EqPreset.Match(catalog,"Headphones (2- Sennheiser HD 600 Stereo)")==hd,"driver ordinal inside wrapper");
+        Check(EqPreset.Match(catalog,"Headphones (2- Sennheiser HD 600 MkZZ9 Stereo)")==null,"keep unknown suffix");
+        Check(EqPreset.Match(catalog,"Headphones (Sennheiser HD 600 Stereo)","Sony WH-1000XM4")==null,"abstain on conflicting exact labels");
         Check(EqPreset.Match(catalog,"HD 6000 USB")==null,"model number boundary");
         Check(EqMatcher.Rank(catalog,"USB One","Pro").All(c=>c.Preset.Model!="Beats Pro" && c.Preset.Model!="Verum One"),
             "generic short names cannot identify these headphones");

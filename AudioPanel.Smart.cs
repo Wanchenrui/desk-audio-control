@@ -8,8 +8,28 @@ internal sealed partial class AudioPanel
     readonly SceneTracker scenes = new SceneTracker(
         ReadNumber("SceneConfirmMs",5000,0,60000),ReadNumber("SceneDwellMs",15000,0,300000));
     string[] expectedOutputs, expectedInputs;
-    DecisionRecord pendingRoute;
+    DecisionRecord pendingRoute,awaitingStay;
+    long stayFrom;
+    void TrackChoice(DecisionRecord row)
+    {
+        awaitingStay=null;
+        row.ObservedSeconds=0;
+        journal.Add(row);
+        awaitingStay=row; stayFrom=clock.ElapsedMilliseconds;
+    }
+    void CheckStay(Snapshot snap)
+    {
+        var row=awaitingStay;
+        if (row==null) return;
+        long elapsed=clock.ElapsedMilliseconds-stayFrom;
+        if (!Same(row.Target,snap.Outputs[1]) || elapsed>60000) { awaitingStay=null; return; }
+        if (elapsed<30000) return;
+        awaitingStay=null;
+        try { journal.ConfirmStay(row.Id,(int)(elapsed/1000)); }
+        catch (Exception e) { Fail("未记录设备停留时长 · "+e.Message); }
+    }
     long offerUntil;
+    bool virtualOffers=LocalSettings.Get("VirtualOffers")=="1";
     int sensitivity = ReadNumber("RouteSensitivity",50,0,100);
     int autonomy = ReadNumber("RouteAutonomy",-1,-1,3);
 
@@ -24,10 +44,11 @@ internal sealed partial class AudioPanel
     }
     static string[] Three(string id) { return new[] { id,id,id }; }
 
-    void Activity(string source,string devices,string reason,string result)
+    void Activity(string source,string devices,string reason,string result,Snapshot batch=null)
     {
         var entry = DecisionRecord.Create(source,devices,reason,result);
         entry.Scene = scenes.Current;
+        if (batch!=null) { batch.Notes.Add(entry); return; }
         try { journal.Add(entry); } catch (Exception error) { Fail("活动时间线 · " + error.Message); }
     }
 
@@ -41,14 +62,14 @@ internal sealed partial class AudioPanel
         }
         return result;
     }
-    bool RecordConnections(List<SmartGroup> previous,List<SmartGroup> current,ScanReason reasons)
+    bool RecordConnections(List<SmartGroup> previous,Snapshot snap,ScanReason reasons)
     {
         var old = Connections(previous);
-        var next = Connections(current);
+        var next = Connections(snap.Groups);
         var added = next.Where(p => !old.ContainsKey(p.Key)).Select(p => p.Value).Distinct().ToArray();
         var removed = old.Where(p => !next.ContainsKey(p.Key)).Select(p => p.Value).Distinct().ToArray();
-        if (removed.Length > 0) Activity(reasons.ToString(),String.Join("、",removed),"端口或插头已断开","removed");
-        if (added.Length > 0) Activity(reasons.ToString(),String.Join("、",added),"检测到端口或插头","connected");
+        if (removed.Length > 0) Activity(reasons.ToString(),String.Join("、",removed),"端口或插头已断开","removed",snap);
+        if (added.Length > 0) Activity(reasons.ToString(),String.Join("、",added),"检测到端口或插头","connected",snap);
         return added.Length + removed.Length != 0;
     }
 
@@ -76,14 +97,16 @@ internal sealed partial class AudioPanel
             correction.Scene = last.Scene; correction.DeviceKey = last.DeviceKey; correction.Related = last.Id;
             journal.Add(correction);
         }
+        if (Same(previous,id)) { Activity(source,g==null ? "默认输出" : g.Name,"仅默认角色变化，未计入偏好","role"); return; }
         var row = DecisionRecord.Create(source,g == null ? "默认输出" : g.Name,"默认输出角色变化","manual");
         row.DeviceKey = g == null ? null : g.Key; row.Scene = scenes.Current;
-        journal.Add(row);
+        row.Target=id;
+        TrackChoice(row);
     }
     RouteCandidate[] Candidates(Snapshot snap,List<DecisionRecord> history,string[] added)
     {
         var candidates = new List<RouteCandidate>();
-        var now = DateTime.UtcNow;
+        var choices = new ChoiceHistory(history,DateTime.UtcNow);
         string current=snap.Outputs[1];
         foreach (var g in snap.Groups.Where(g => !g.Virtual && SmartPolicy.PrimaryForFlow(g,snap.Groups,0,current)))
         {
@@ -94,8 +117,8 @@ internal sealed partial class AudioPanel
             int form;
             if (!g.Forms.TryGetValue(pick.Id,out form)) form = -1;
             bool infer = mode == "auto" || mode == "show";
-            var trust = RouteTrust.From(history,g.Key,scenes.Current,now);
-            var feedback=RouteFeedback.From(history,g.Key,scenes.Current,now);
+            var trust = RouteTrust.From(choices,g.Key,scenes.Current);
+            var feedback=RouteFeedback.From(choices,g.Key,scenes.Current);
             candidates.Add(new RouteCandidate { Id = pick.Id, Key = g.Key, Name = g.Name,
                 Headphones = mode == "headphones" || mode == "duplex" || (infer && (form == 3 || form == 5)),
                 Speaker = mode == "speaker" || (infer && form == 1), Stereo = pick.Channels >= 2,
@@ -125,22 +148,36 @@ internal sealed partial class AudioPanel
     DecisionRecord PlanRoute(Snapshot snap,string source,string[] added,long since)
     {
         var guard = SwitchGuard.Evaluate(snap.Signals);
-        var evidence = new SwitchEvidence { ModelVersion=1,
+        var evidence = new SwitchEvidence { ModelVersion=2,
             PresenceEvidence=snap.Groups.Where(g=>!g.Virtual).SelectMany(g=>g.Outputs.Where(p=>p.Presence!=null)
                 .Select(p=>p.Name+" · "+p.Presence.State+" · "+p.Presence.Reason)).ToArray(), DefaultOutput = snap.Outputs[1], Scene = scenes.Current, Sessions = snap.Signals.Sessions,
             Ranked = Candidates(snap,journal.Records(),added), Sensitivity = sensitivity, Guard = tuningJob!=null ? "正在进行声音调优" : guard.Blocked ? guard.Reason : null,
             GuardCode = tuningJob!=null ? "tuning" : guard.Code, ConfirmationReason = guard.MaxLevel==1 ? guard.Reason : null,
             Quiet = clock.ElapsedMilliseconds < quietUntil, CanRestore = snap.Outputs.All(v => !String.IsNullOrEmpty(v)) };
+        if (guard.Code=="virtual_monitor" && !virtualOffers && evidence.Guard==null) {
+            evidence.Guard="虚拟输入有系统会话，默认保留当前设备";
+            evidence.ConfirmationReason=null;
+        }
         if (guard.MaxLevel==1) foreach (var candidate in evidence.Ranked) candidate.Level=Math.Min(1,candidate.Level);
         var best = evidence.Winner();
         string[] inputs = null;
         if (best != null && evidence.Guard == null)
         {
             var g = snap.Groups.First(x => Same(x.Key,best.Key));
+            var runner=evidence.Ranked.Where(c=>c!=best && !Same(c.Id,evidence.DefaultOutput))
+                .OrderByDescending(c=>c.Score(evidence)).FirstOrDefault();
+            if (runner!=null && best.Score(evidence)-runner.Score(evidence)<6 && best.Level>1) {
+                best.Level=1; evidence.ConfirmationReason="与 "+runner.Name+" 得分接近，请确认";
+            }
+            if ((!tuneEnabled || guard.Code=="virtual_monitor") && HighLevel(best.Id,evidence.DefaultOutput,g)>0) {
+                best.Level=Math.Min(1,best.Level);
+                evidence.ConfirmationReason="耳机音量较高，请确认后切换"+(guard.Reason==null ? "" : " · "+guard.Reason);
+            }
             if (g.Kind == "Bluetooth" && snap.Inputs.Any(id => ContainsId(g.Inputs,id)))
             {
                 try
                 {
+                    if (guard.Code=="virtual_monitor") throw new InvalidOperationException("虚拟输入正在使用，保留现有蓝牙话筒角色");
                     inputs = BluetoothPlan.InputTargets(g,snap.Inputs,IndependentMic(snap));
                     evidence.PairCurrentInput = inputs != null;
                     if (inputs!=null) {
@@ -174,11 +211,14 @@ internal sealed partial class AudioPanel
         try
         {
             var row = PlanRoute(snap,reasons.ToString(),added,since);
-            if (row.Result == "skipped") { journal.Add(row); return; }
+            lastDecision=row.Reason;
+            // Commit related activity and the intent atomically before touching Windows.
+            journal.AddRange(snap.Notes.Concat(new[]{row}));
+            snap.Notes.Clear();
+            if (row.Result=="skipped") return;
             var best = row.Evidence.Winner();
             if (best.Level < 2)
             {
-                journal.Add(row);
                 if (best.Level == 1)
                 {
                     pendingRoute = row; offerUntil = clock.ElapsedMilliseconds + 60000;
@@ -220,7 +260,7 @@ internal sealed partial class AudioPanel
             mismatch = "设备或场景已经变化";
         var recent = offer.Evidence.Ranked.Where(p => p.Recent).Select(p => p.Key).ToArray();
         var row=PlanRoute(snap,"执行建议",recent,since);
-        if (mismatch == null && (row.Result != "offer" || !Same(row.Target,offer.Target) ||
+        if (mismatch == null && (row.Evidence.GuardCode!=offer.Evidence.GuardCode || row.Result != "offer" || !Same(row.Target,offer.Target) ||
             !(row.InputAfter == null && offer.InputAfter == null || SameRoles(row.InputAfter,offer.InputAfter))))
             mismatch = row.Evidence.SkipReason() ?? "当前建议已变化";
         row.Related = offer.Id;
@@ -230,6 +270,7 @@ internal sealed partial class AudioPanel
             journal.Add(row); throw new InvalidOperationException(mismatch);
         }
         row.Result = "prepared";
+        journal.Add(row);
         ExecuteRoute(row,snap.Inputs,since);
     }
     bool CheckIntent(DecisionRecord intent,string[] inputRoles,bool confirmed,VolumeChange landing)
@@ -238,8 +279,13 @@ internal sealed partial class AudioPanel
         var guard=audio.RouteGuard(roles);
         string code=null,reason=null;
         if (guard.Blocked || (guard.MaxLevel==1 && !confirmed)) { code=guard.Code; reason=guard.Reason; }
+        else if (guard.Code=="virtual_monitor" && (!virtualOffers || intent.Evidence.GuardCode!=guard.Code || intent.InputAfter!=null || landing!=null)) {
+            code=guard.Code; reason=guard.Reason;
+        }
         else if (!SameRoles(intent.Before,roles) || !SameRoles(inputRoles,audio.Inputs())) {
             code="route_changed"; reason="默认角色已经改变";
+        } else if (landing!=null && (audio.Level(intent.Target)!=landing.Next || audio.Muted(intent.Target))) {
+            code="volume_changed"; reason="预调期间音量或静音状态已变化";
         } else if (clock.ElapsedMilliseconds<quietUntil) { code="quiet_period"; reason="处于静默期"; }
         if (reason==null) return true;
         AbortLanding(landing,intent.Before);
@@ -251,7 +297,6 @@ internal sealed partial class AudioPanel
     }
     void ExecuteRoute(DecisionRecord intent,string[] inputRoles,long since)
     {
-        journal.Add(intent);
         var targets = Three(intent.Target);
         bool writing = false;
         VolumeChange volumeChange=null;
@@ -259,7 +304,13 @@ internal sealed partial class AudioPanel
         {
             bool confirmed = intent.Source == "执行建议";
             if (!CheckIntent(intent,inputRoles,confirmed,null)) return;
-            volumeChange=PrepareLanding(intent.Target,intent.Before[1],intent.Id,confirmed);
+            if (intent.Evidence.GuardCode!="virtual_monitor")
+                volumeChange=PrepareLanding(intent.Target,intent.Before[1],intent.Id,confirmed);
+            if (volumeChange==null && !CheckUnattenuated(intent.Target,intent.Before,intent.Evidence.ConfirmationReason,confirmed)) {
+                var cancel=DecisionRecord.Create(intent.Source,intent.Candidates,"耳机音量较高，已保留当前输出","skipped");
+                cancel.Related=intent.Id; cancel.Scene=intent.Scene; cancel.ReasonCode="high_level"; cancel.Timing=intent.Timing;
+                journal.Add(cancel); Notify(cancel.Reason); return;
+            }
             if (!CheckIntent(intent,inputRoles,confirmed,volumeChange)) return;
             writing = true;
             audio.OutputWritesComplete = () => intent.Timing.WriteMs = RouteTiming.Elapsed(since,Stopwatch.GetTimestamp());
@@ -292,7 +343,7 @@ internal sealed partial class AudioPanel
         done.Related = intent.Id; done.Target = intent.Target; done.DeviceKey = intent.DeviceKey; done.Scene = intent.Scene;
         done.Before = intent.Before; done.InputBefore = intent.InputBefore; done.InputAfter = intent.InputAfter; done.Evidence = intent.Evidence;
         BeginFade(volumeChange);
-        journal.Add(done);
+        TrackChoice(done);
         var best = done.Evidence.Winner();
         if (best.Level != 3) ShowRoute(best.Name,done.Target,true);
     }

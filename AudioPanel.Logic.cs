@@ -28,6 +28,8 @@ internal sealed partial class AudioPanel
     {
         if (status == null) return;
         status.Role = tone; status.Text = text;
+        Describe(status,text);
+        status.AccessibleName=text;
     }
 
     // Segoe MDL2 Assets glyph for the kind of device a group represents.
@@ -67,7 +69,9 @@ internal sealed partial class AudioPanel
         try
         {
             lastScanError = null;
+            observed=snap.Signals;
             if (!hasSnapshot) RestoreQuietPeriod();
+            CheckStay(snap);
             var previous = groups;
             AssessPresence(snap,true);
             groups = snap.Groups;
@@ -89,8 +93,9 @@ internal sealed partial class AudioPanel
                 }
             }
             bool sceneChanged = scenes.Observe(snap.Signals.ObservedScene(scenes.Current),clock.ElapsedMilliseconds);
-            bool topology = hasSnapshot && RecordConnections(previous,groups,reasons);
-            if (sceneChanged) Activity("场景识别","",scenes.Current,"scene");
+            bool topology = hasSnapshot && RecordConnections(previous,snap,reasons);
+            if (quick!=null && !quick.IsDisposed && (topology || !SameRoles(expectedOutputs,snap.Outputs))) quick.Close();
+            if (sceneChanged) Activity("场景识别","",scenes.Current,"scene",snap);
             if (!topology && hasSnapshot && (!SameRoles(expectedOutputs,snap.Outputs) || !SameRoles(expectedInputs,snap.Inputs)))
             {
                 quietUntil = clock.ElapsedMilliseconds + 30000;
@@ -108,6 +113,11 @@ internal sealed partial class AudioPanel
             if (cycleOnReady) { cycleOnReady = false; Act(Cycle); }
             else if (preferNew && (added.Count > 0 || sceneChanged || topology))
                 ConsiderRoute(snap,reasons,since,added.ToArray());
+            if (snap.Notes.Count>0) {
+                try { journal.AddRange(snap.Notes); }
+                catch(Exception error) { Fail("活动时间线 · "+error.Message); }
+            }
+            if (quick!=null && !quick.IsDisposed && !Same(defaultOut,snap.Outputs[1])) quick.Close();
             if (presets!=null && added.Count>0 && groups.Where(g=>added.Contains(g.Key)).Any(g=>
                 g.Outputs.Any(p=>EqPreset.Match(presets,g.Name,p.Name,p.Bus)!=null))) rail.Badge(TunePageIndex,true);
             RefreshSmartSettings();
@@ -120,6 +130,7 @@ internal sealed partial class AudioPanel
             ShowSelection();
             string o = NameFor(defaultOut, 0), m = NameFor(defaultIn, 1);
             rail.Defaults(o, m);
+            Describe(rail,"默认输出  "+o+"\n默认输入  "+m+"\nCtrl + 1 至 4 切换页面，F5 刷新设备");
             if (statusUntil == 0) SetStatus(hint, Tone.Muted);
             string tip = "桌面音频 · " + o; tray.Text = tip.Length > 62 ? tip.Substring(0, 62) : tip;
         }
@@ -129,7 +140,7 @@ internal sealed partial class AudioPanel
     string lastScanError;
     void ScanFailed(Exception e)
     {
-        pendingRoute = null;
+        pendingRoute = null; awaitingStay=null;
         if (lastScanError != e.Message) Activity("设备扫描","",e.Message,"anomaly");
         lastScanError = e.Message;
         statusUntil = 0; SetStatus("设备状态暂时不可用 · " + e.Message, Tone.Warn); LocalSettings.Log(e.ToString());
@@ -138,6 +149,7 @@ internal sealed partial class AudioPanel
     // What a scan reads from Windows. It touches no window state, so it can be taken on any thread.
     sealed class Snapshot
     {
+        public readonly List<DecisionRecord> Notes=new List<DecisionRecord>();
         public List<SmartGroup> Groups;
         public string[] Outputs, Inputs;
         public SceneSignals Signals;
@@ -147,11 +159,15 @@ internal sealed partial class AudioPanel
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         var snap = new Snapshot { ScanStart = start, Groups = changed==null ? audio.Scan() : audio.ScanChanged(changed), Outputs = audio.Outputs(), Inputs = audio.Inputs() };
-        snap.Signals = audio.Context(snap.Groups,snap.Outputs);
+        snap.Signals = audio.Context(snap.Groups,snap.Outputs,snap.Inputs);
         snap.ScanEnd = System.Diagnostics.Stopwatch.GetTimestamp();
         return snap;
     }
-    long NextScanAt() { return clock.ElapsedMilliseconds + (events.Registered ? 10000 : 2500); }
+    long NextScanAt()
+    {
+        long due=clock.ElapsedMilliseconds+(events.Registered ? 10000 : 2500);
+        return awaitingStay==null ? due : Math.Min(due,stayFrom+30000);
+    }
 
     void ShowSelection()
     {
@@ -166,6 +182,11 @@ internal sealed partial class AudioPanel
             (state==null || g.Virtual ? "" : " · "+state.State+" · "+state.Reason);
         hero.Glyph = g == null ? "" : GlyphFor(g, SmartPolicy.RoleLabel(g));
         hero.Live = g != null && (ContainsId(g.Outputs, defaultOut) || ContainsId(g.Inputs, defaultIn));
+        Describe(heroName,heroName.Text);
+        string detail=heroDetail.Text;
+        if (g!=null && !g.Virtual && state!=null)
+            heroDetail.Text=g.Kind+"  ·  "+g.Outputs.Count+" 路播放 / "+g.Inputs.Count+" 路录音  ·  "+state.State;
+        Describe(heroDetail,detail);
         hero.Invalidate();
         var found = new List<AudioItem>[2];
         for (int f = 0; f < 2; f++) found[f] = g == null ? new List<AudioItem>() : SmartPolicy.Choices(g, f, showAll.Checked);
@@ -193,6 +214,8 @@ internal sealed partial class AudioPanel
             var p = chosen[f]; bool ok = p != null;
             mute[f].Enabled = route[f].Enabled = volume[f].Enabled = picker[f].Enabled = ok;
             picker[f].Text = ok ? p.Name : (f == 0 ? "此设备没有播放功能" : "此设备没有录音功能");
+            Describe(picker[f],picker[f].Text);
+            picker[f].AccessibleName=(f==0 ? "播放" : "录音")+"端口 · "+picker[f].Text;
             if (f == 0) balance.Enabled = fx.Enabled = ok;
             if (!ok)
             {
@@ -202,16 +225,23 @@ internal sealed partial class AudioPanel
             }
             try
             {
-                int n = AudioCore.Volume(p.Id);
+                int n = audio.Level(p.Id);
                 if (!volume[f].Dragging) volume[f].Set(n);
                 laneValue[f].Text = n + " %";
-                bool muted = AudioCore.Muted(p.Id);
+                bool muted = audio.Muted(p.Id);
                 mute[f].Text = muted ? "已静音" : "静音"; mute[f].On = muted;
                 laneValue[f].Role = muted ? Tone.Muted : Tone.Ink;
                 bool current = Same(p.Id, f == 0 ? defaultOut : defaultIn);
-                route[f].Text = current ? "当前默认" : "设为默认"; route[f].On = current;
+                string[] roles=f==0 ? expectedOutputs : expectedInputs;
+                bool all=current && roles!=null && roles.All(id=>Same(id,p.Id));
+                route[f].Text = current ? (all ? "当前默认" : "统一默认") : "设为默认";
+                route[f].On=current;
+                route[f].AccessibleName=(f==0 ? "播放" : "录音")+" · "+route[f].Text;
+                Describe(route[f],all ? "已是所有角色的默认设备" : "将控制台、多媒体和通信角色都设为此端口");
+                route[f].Enabled=!all;
             }
-            catch (Exception e) { if (!EndpointUnavailable(e)) throw; laneValue[f].Text = "离线"; }
+            catch (Exception e) { if (!EndpointUnavailable(e)) throw; laneValue[f].Text = "离线";
+                mute[f].Enabled=route[f].Enabled=volume[f].Enabled=false; meter[f].Feed(0); }
         }
     }
 

@@ -52,6 +52,11 @@ internal sealed class FlatSlider : UiControl
         drag = true; Change(FromX(e.X), true); Invalidate();
     }
     protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (drag) Change(FromX(e.X), true); }
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        if (drag && !Capture) { drag=false; Invalidate(); }
+        base.OnMouseCaptureChanged(e);
+    }
     protected override void OnMouseUp(MouseEventArgs e) { drag = false; Invalidate(); base.OnMouseUp(e); }
     protected override void OnMouseWheel(MouseEventArgs e)
     {

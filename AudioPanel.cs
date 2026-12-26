@@ -30,9 +30,11 @@ internal sealed partial class AudioPanel : Form
     readonly HashSet<string> pendingIds=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     bool fullScan;
     long pendingSince;
-    long nextJournalCleanup;
+    long nextJournalCleanup=24L*60*60*1000;
     long actionRevision, quietUntil;
-    bool hotUndo, hasSnapshot, cycleOnReady;
+    bool hasSnapshot, cycleOnReady;
+    Keys undoKey;
+    string UndoShortcut { get { return undoKey==Keys.None ? "" : "Ctrl + Alt + "+undoKey; } }
     Dictionary<string,int> corrections;
     readonly DevicePresence presence=new DevicePresence();
     string selectedPort;
@@ -49,23 +51,48 @@ internal sealed partial class AudioPanel : Form
     string defaultOut, defaultIn, portSignature, hint = "";
     bool busy, closing, hotOut, hotMic, preferNew, built;
     long nextScan = long.MaxValue, nextView, nextPoll, statusUntil;
-    readonly ScanGate gate = new ScanGate(400, 2000);
+    readonly ScanGate gate = new ScanGate(180, 850);
+    Task historyWarm;
+    Task<Snapshot> firstSnapshot;
+    IntPtr foregroundWindow=SceneContext.ForegroundWindow();
+    long foregroundDue=Int64.MaxValue, lastForegroundScan=-3000;
 
     int P(float v) { return Theme.Px(this, v); }
 
-    public AudioPanel(bool hidden, EventWaitHandle open) : this(hidden,open,new PanelAudio()) { }
+    static int BindHotKey(IntPtr handle,int id,Keys key)
+    {
+        if (RegisterHotKey(handle,id,0x4003,(uint)key)) return 0;
+        int error=Marshal.GetLastWin32Error();
+        return error==0 ? -1 : error;
+    }
 
-    internal AudioPanel(bool hidden, EventWaitHandle open, PanelAudio audio)
+    void BindShortcuts(IntPtr window,Func<IntPtr,int,Keys,int> bind)
+    {
+        const int alreadyRegistered=1409;
+        hotOut=bind(window,1,Keys.F8)==0;
+        hotMic=bind(window,2,Keys.F7)==0;
+        int result=bind(window,3,Keys.F9);
+        undoKey=result==0 ? Keys.F9 : Keys.None;
+        if (result==alreadyRegistered && bind(window,3,Keys.F6)==0) undoKey=Keys.F6;
+    }
+
+    public AudioPanel(bool hidden, EventWaitHandle open) : this(hidden,open,new PanelAudio(),BindHotKey) { }
+
+    internal AudioPanel(bool hidden, EventWaitHandle open, PanelAudio audio, Func<IntPtr,int,Keys,int> bind=null)
     {
         this.audio = audio;
         events = new EndpointEvents(bus);
+        // Overlap cold COM discovery and the initial journal read with window creation.
+        // Only the normal UI scan loop may consume this snapshot.
+        firstSnapshot=Task.Run(()=>TakeSnapshot());
+        historyWarm=Task.Run((Action)WarmHistory);
         openEvent = open; preferNew = LocalSettings.Get("PreferNewOutput") == "1";
         Text = "桌面音频"; Icon = DeskIcon.Create(); Font = Theme.Face(9f);
         AutoScaleMode = AutoScaleMode.None; DoubleBuffered = true;
         BackColor = Theme.Window; ForeColor = Theme.Ink; StartPosition = FormStartPosition.Manual;
-        Screen target = Screen.AllScreens.FirstOrDefault(s => !s.Primary) ?? Screen.PrimaryScreen;
+        Screen target = Screen.FromPoint(Cursor.Position);
         var area = target.WorkingArea;
-        ClientSize = new Size(Math.Min(P(1040), area.Width - P(24)), Math.Min(P(640), area.Height - P(60)));
+        ClientSize = new Size(Math.Min(P(1120), area.Width - P(24)), Math.Min(P(710), area.Height - P(60)));
         MinimumSize = SizeFromClientSize(new Size(Math.Min(P(980), ClientSize.Width), Math.Min(P(560), ClientSize.Height)));
         Location = new Point(Math.Max(area.X, area.X + (area.Width - Width) / 2), Math.Max(area.Y, area.Y + (area.Height - Height) / 2));
         InitLanding(); BuildShell();
@@ -73,23 +100,25 @@ internal sealed partial class AudioPanel : Form
         BuildTray();
         IntPtr window = Handle;
         updates.Start();
-        hotOut = RegisterHotKey(window, 1, 0x4003, (uint)Keys.F8); hotMic = RegisterHotKey(window, 2, 0x4003, (uint)Keys.F7);
-        hotUndo = RegisterHotKey(window, 3, 0x4003, (uint)Keys.F9);
+        if (bind!=null) BindShortcuts(window,bind);
         UpdateShortcuts();
-        built = true; LayoutAll(); Chrome();
+        built = true; LayoutAll(); Chrome(); AttachCatalog();
         journal.Changed += delegate { corrections=null; };
         bus.Wake += WakeScanner;
         scanTimer.Tick += delegate { PumpScanner(); };
         bus.Publish(ScanReason.Startup);
         WakeScanner(); // A callback may already be waiting from before the window handle existed.
         if (AppConfig.Store.Warning != null) { hint = AppConfig.Store.Warning; SetStatus(hint,Tone.Warn); }
+        ratingTimer.Tick+=delegate { SaveSliders(); };
         timer.Interval = hidden ? 420 : 60; timer.Tick += OnTick; timer.Start();
         Theme.Changed += OnThemeChanged;
         VisibleChanged += delegate { timer.Interval = Visible ? 60 : 420; };
-        FormClosing += (s, e) => { if (!closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        FormClosing += (s, e) => { SaveSliders(); if (!closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         FormClosed += (s, e) => {
-            CancelTuningJob(); StopLanding(); landingTimer.Dispose(); Theme.Changed -= OnThemeChanged; timer.Stop(); bus.Wake -= WakeScanner; scanTimer.Dispose(); events.Dispose(); if (overlay != null) overlay.Dispose(); foreach (var peak in peaks) peak.Dispose();
-            UnregisterHotKey(window, 1); UnregisterHotKey(window, 2); UnregisterHotKey(window, 3);
+            hints.Dispose(); ratingTimer.Dispose(); CancelTuningJob(); StopLanding(); landingTimer.Dispose(); Theme.Changed -= OnThemeChanged; timer.Stop(); bus.Wake -= WakeScanner; scanTimer.Dispose(); events.Dispose(); if (overlay != null) overlay.Dispose(); foreach (var peak in peaks) peak.Dispose();
+            if (hotOut) UnregisterHotKey(window, 1);
+            if (hotMic) UnregisterHotKey(window, 2);
+            if (undoKey!=Keys.None) UnregisterHotKey(window, 3);
             tray.Visible = false; tray.Dispose(); Application.ExitThread();
         };
     }
@@ -108,6 +137,7 @@ internal sealed partial class AudioPanel : Form
     }
     void ShowPage(int index)
     {
+        if (built) SaveSliders();
         for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == index;
         if (index == UpdatePageIndex) { rail.Badge(UpdatePageIndex, false); if (updates != null) updates.Visit(); }
         if (index!=TunePageIndex) CancelTuningJob();
@@ -118,11 +148,22 @@ internal sealed partial class AudioPanel : Form
     {
         if (!built) return;
         SuspendLayout();
-        int railWidth = P(220), w = ClientSize.Width, h = ClientSize.Height;
+        int railWidth = P(208), w = ClientSize.Width, h = ClientSize.Height;
         rail.SetBounds(0, 0, railWidth, h);
-        foreach (var page in pages) page.SetBounds(railWidth, 0, Math.Max(0, w - railWidth), h);
+        foreach (var page in pages) page.SetBounds(railWidth,0,Math.Max(0,w-railWidth),Math.Max(0,h-P(48)));
+        status.SetBounds(railWidth+P(24),h-P(42),Math.Max(0,w-railWidth-P(206)),P(34));
+        historyButton.SetBounds(w-P(168),h-P(42),P(142),P(33));
         LayoutDevices(pages[0]); LayoutSettings(pages[1]); LayoutTuning(pages[TunePageIndex]);
         ResumeLayout(false);
+    }
+    protected override bool ProcessCmdKey(ref Message msg,Keys key)
+    {
+        if (key>= (Keys.Control|Keys.D1) && key<=(Keys.Control|Keys.D4)) {
+            rail.Index=(int)key-(int)(Keys.Control|Keys.D1); return true;
+        }
+        if (key==Keys.F5) { bus.Publish(ScanReason.Refresh); return true; }
+        if (key==Keys.Escape && tuningJob!=null) { CancelTuningJob(); return true; }
+        return base.ProcessCmdKey(ref msg,key);
     }
     protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutAll(); }
     protected override void OnDpiChanged(DpiChangedEventArgs e) { base.OnDpiChanged(e); LayoutAll(); Invalidate(true); }
@@ -130,7 +171,7 @@ internal sealed partial class AudioPanel : Form
     void BuildTray()
     {
         var menu = new ContextMenuStrip();
-        menu.Opening += delegate
+        menu.Opening += (sender,opening) =>
         {
             menu.Items.Clear(); bus.Publish(ScanReason.Refresh); ThemedMenu.Apply(menu);
             menu.Items.Add("打开音频面板", null, (o, a) => Open());
@@ -144,11 +185,14 @@ internal sealed partial class AudioPanel : Form
             }
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("默认话筒静音 / 取消静音", null, (o, a) => Act(ToggleDefaultMic));
-            menu.Items.Add("撤销最近自动切换", null, (o, a) => Act(() => UndoRoute("托盘")));
+            var undo=(ToolStripMenuItem)menu.Items.Add("撤销最近自动切换", null, (o, a) => Act(() => UndoRoute("托盘")));
+            undo.ShortcutKeyDisplayString=UndoShortcut;
             if (pendingRoute != null && clock.ElapsedMilliseconds < offerUntil)
                 menu.Items.Add("执行建议 · " + pendingRoute.Evidence.Winner().Name, null, (o,a) => Act(AcceptOffer));
             menu.Items.Add("活动时间线…", null, (o, a) => Act(ShowDecisions,false));
             menu.Items.Add("退出", null, (o, a) => { closing = true; Close(); });
+            // WinForms pre-cancels Opening when a dynamic menu starts empty.
+            opening.Cancel=false;
         };
         tray.ContextMenuStrip = menu; tray.Icon = Icon; tray.Text = "桌面音频"; tray.Visible = true;
         tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowQuick(); };
@@ -156,6 +200,16 @@ internal sealed partial class AudioPanel : Form
 
     QuickPanel quick;
     // Left click on the tray icon opens a small panel; the full window stays one click further.
+    void QuickAction(string id,Action change)
+    {
+        var panel=quick;
+        if (panel==null || panel.IsDisposed || id==null) return;
+        try {
+            if (!Same(audio.Default(0,1),id)) { panel.Close(); Fail("默认输出已变化，请重新打开快捷面板"); return; }
+            Act(change,false);
+            if (!panel.IsDisposed) panel.Sync(audio.Level(id),audio.Muted(id));
+        } catch(Exception error) { panel.Close(); Fail(error.Message); }
+    }
     void ShowQuick()
     {
         if (QuickPanel.JustClosed) return;
@@ -167,15 +221,14 @@ internal sealed partial class AudioPanel : Form
             var current = id == null ? null : groups.FirstOrDefault(g => ContainsId(g.Outputs,id));
             string name = current == null ? "默认输出" : current.Name;
             var panel = new QuickPanel(OutputCycle(),p => current != null && ContainsId(current.Outputs,p.Id),
-                id == null ? 0 : audio.Level(id),id != null && audio.Muted(id),
+                id == null ? -1 : audio.Level(id),id != null && audio.Muted(id),
                 p => Act(() => SetDefault(p)),
-                n => Act(() => {
-                    if (id == null) return;
+                n => QuickAction(id,() => {
                     quietUntil = clock.ElapsedMilliseconds + 30000;
                     if (ramp != null && Same(ramp.Endpoint,id)) StopLanding();
                     audio.SetLevel(id,n);
-                },false),
-                () => Act(() => { if (id != null) Toggle(new AudioItem { Id = id, Flow = 0, Name = name }); }),
+                }),
+                () => QuickAction(id,() => Toggle(new AudioItem { Id = id, Flow = 0, Name = name })),
                 Open);
             panel.FormClosed += delegate { if (quick == panel) quick = null; };
             quick = panel; panel.Display();
@@ -187,14 +240,24 @@ internal sealed partial class AudioPanel : Form
     void OnTick(object sender, EventArgs e)
     {
         long now = clock.ElapsedMilliseconds;
-        if (now >= nextScan)
+        if (preferNew && hasSnapshot && now>=nextPoll) {
+            var current=SceneContext.ForegroundWindow();
+            if (current!=foregroundWindow) {
+                foregroundWindow=current;
+                foregroundDue=current==Handle ? Int64.MaxValue : Math.Max(lastForegroundScan+3000,now+750);
+            }
+        }
+        if ((now>=nextScan || (preferNew && (now>=foregroundDue || now>=scenes.NextCheck))) && !gate.Running && !gate.Pending)
         {
             nextScan = long.MaxValue;
+            foregroundDue=Int64.MaxValue; lastForegroundScan=now;
             bus.Publish(ScanReason.Poll);
         }
         if (now >= nextPoll)
         {
             nextPoll = now + 420;
+            if (pendingRoute!=null && now>=offerUntil) { pendingRoute=null; RefreshSmartSettings(); }
+            if (Visible && now>=updateSummaryAt) { updateSummaryAt=now+950; UpdateSummary(); }
             try { LearnIfDue(); } catch (Exception error) { Fail(error.Message); }
             if (now >= nextJournalCleanup)
             {
@@ -226,8 +289,12 @@ internal sealed partial class AudioPanel : Form
         if (dirty==null) fullScan=true; else pendingIds.UnionWith(dirty);
         if (pendingReasons == ScanReason.None && batch != ScanReason.None) pendingSince = since;
         pendingReasons |= batch;
-        if ((batch & Hardware) != 0)
-            gate.Request(now);
+        if ((batch & Hardware) != 0) {
+            gate.Request(now,(batch & ScanReason.Property)!=0 ? 240 : (batch & Hardware)==ScanReason.Default ? 110 : 180);
+            // Overlap cold history preparation with the hardware settling interval.
+            if (historyWarm==null || historyWarm.IsCompleted)
+                historyWarm=Task.Run((Action)WarmHistory);
+        }
         else if (batch != ScanReason.None) gate.Refresh(now);
         if (gate.Running || !gate.Pending) return;
         if (gate.TryBegin(now))
@@ -241,14 +308,30 @@ internal sealed partial class AudioPanel : Form
         else { scanTimer.Interval = gate.Delay(now); scanTimer.Start(); }
     }
 
+    void WarmHistory()
+    {
+        try { journal.Warm(); }
+        catch (Exception) { /* The normal read reports the error and prevents automatic execution. */ }
+    }
     async void RunScan(ScanReason reasons,long since,string[] ids)
     {
         long revision = actionRevision;
         try
         {
+            foregroundDue=Int64.MaxValue;
             long scanStart=Stopwatch.GetTimestamp();
-            var snap = await Task.Run(()=>TakeSnapshot(ids));
-            snap.ScanStart=scanStart;
+            var initial=firstSnapshot;
+            firstSnapshot=null;
+            Snapshot snap=null;
+            if (initial!=null) {
+                try { snap=await initial; }
+                catch (Exception) { if ((reasons & Hardware)==0) throw; }
+            }
+            if (snap==null || (reasons & Hardware)!=0) {
+                snap=await Task.Run(()=>TakeSnapshot(ids));
+                snap.ScanStart=scanStart;
+            }
+            if (historyWarm!=null) await historyWarm;
             if (closing || IsDisposed) return;
             PumpScanner(); // Pick up hardware changes that arrived while Windows was enumerating.
             if ((pendingReasons & Hardware) != 0) { pendingReasons |= reasons; pendingSince = since; }

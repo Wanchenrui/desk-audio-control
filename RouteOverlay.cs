@@ -33,7 +33,7 @@ internal sealed class RouteOverlay : Form
     public RouteOverlay(string device,int level,Action action,string actionLabel = "撤销")
     {
         label = device; volume = level; hasAction = action != null;
-        if (actionLabel == "执行") timeout.Interval = 6000;
+        if (hasAction) timeout.Interval=actionLabel=="执行" ? 8000 : 5000;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true; BackColor = Theme.Surface; AccessibleName = "音频设备切换 · " + device;

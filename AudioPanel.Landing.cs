@@ -58,6 +58,37 @@ internal sealed partial class AudioPanel
         var curve=DeviceGain(id);
         levels.Learn(key,level,LevelPlanner.MeasuredDb(curve,level));
     }
+    static bool Headphones(SmartGroup g,string id)
+    {
+        if (g==null) return false;
+        int form; g.Forms.TryGetValue(id,out form);
+        string mode=SmartPolicy.Mode(g);
+        return mode=="headphones" || mode=="duplex" || form==3 || form==5 ||
+            g.Outputs.Any(p=>Same(p.Id,id) && IsHeadphoneName(p.Name+" "+g.Name));
+    }
+    int HighLevel(string target,string source,SmartGroup g)
+    {
+        if (Same(source,target) || !Headphones(g,target) || audio.Muted(target)) return 0;
+        int level=audio.Level(target);
+        return level>Math.Min(35,SliderValue("HeadphoneCeiling/"+g.Key,60,1,60)) ? level : 0;
+    }
+    internal Func<string,bool> ConfirmHighLevel { get; set; }
+    bool CheckUnattenuated(string target,string[] before,string reason,bool interactive)
+    {
+        var g=groups.FirstOrDefault(x=>ContainsId(x.Outputs,target));
+        int high=HighLevel(target,before[1],g);
+        if (high==0) return true;
+        if (!interactive) return false;
+        string text=g.Name+" 当前音量为 "+high+"%。\r\n"+(reason ?? "本次未启用淡入")+
+            "，切换后将直接按当前音量播放。\r\n\r\n确定要切换吗？";
+        bool accepted=ConfirmHighLevel!=null ? ConfirmHighLevel(text) :
+            MessageBox.Show(Visible ? this : null,text,"确认耳机音量",MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
+        if (!accepted) return false;
+        if (!SameRoles(before,audio.Outputs()) || audio.Level(target)!=high)
+            throw new InvalidOperationException("确认期间音量或默认设备已变化，请重新选择");
+        return true;
+    }
     // Return the durable volume intent to the caller before changing the default roles.
     VolumeChange PrepareLanding(string target,string source,string owner,bool confirmed=false)
     {
@@ -66,10 +97,7 @@ internal sealed partial class AudioPanel
         var g=groups.FirstOrDefault(x=>!x.Virtual && ContainsId(x.Outputs,target));
         if (g==null || audio.Muted(target)) return null;
         var old=groups.FirstOrDefault(x=>ContainsId(x.Outputs,source));
-        int form; g.Forms.TryGetValue(target,out form);
-        string mode=SmartPolicy.Mode(g);
-        bool phones=mode=="headphones" || mode=="duplex" || form==3 || form==5 ||
-            g.Outputs.Any(p=>Same(p.Id,target) && IsHeadphoneName(p.Name+" "+g.Name));
+        bool phones=Headphones(g,target);
         int original=audio.Level(target);
         if (original==0) return null;
         var history=levels.Samples(g.Key);
@@ -78,7 +106,7 @@ internal sealed partial class AudioPanel
         var now=DateTime.UtcNow;
         rampPlan=LevelPlanner.Plan(sourceLevel,original,DeviceGain(source),DeviceGain(target),
             old==null ? new ComfortSample[0] : levels.Samples(old.Key),history,phones,
-            LevelPlanner.Night(now.ToLocalTime().Hour),now,ReadNumber("HeadphoneCeiling/"+g.Key,60,1,60));
+            LevelPlanner.Night(now.ToLocalTime().Hour),now,SliderValue("HeadphoneCeiling/"+g.Key,60,1,60));
         rampHeadphones=phones; rampConfirmed=confirmed;
         if (original==rampPlan.Target && !phones) return null;
         if (audio.Muted(target) || LandingBlocked()) return null;
@@ -88,7 +116,8 @@ internal sealed partial class AudioPanel
     bool LandingBlocked()
     {
         if (!rampConfirmed) return audio.TuningGuard()!=null;
-        return audio.RouteGuard(audio.Outputs()).Blocked;
+        var guard=audio.RouteGuard(audio.Outputs());
+        return guard.Blocked || guard.Code=="virtual_monitor";
     }
     static bool IsHeadphoneName(string text)
     {

@@ -13,12 +13,13 @@ internal sealed partial class AudioPanel
     internal sealed class ReplayAudio : PanelAudio
     {
         public volatile bool Connected, ActiveCall, Bluetooth, HfpOnly;
+        public bool VirtualMonitor;
         public string Foreground;
         public readonly Dictionary<string,int> Levels=new Dictionary<string,int>{{"old-music",55},{"usb",88},{"desk",50}};
         public int LevelAtRoute;
         public float Signal;
         public bool RejectRoute;
-        public Action AfterLevelWrite;
+        public Action AfterLevelWrite, OnNextGuard;
         public override int Level(string id) { return Levels[id]; }
         public override void SetLevel(string id,int value)
         {
@@ -27,7 +28,9 @@ internal sealed partial class AudioPanel
             if (changed!=null) changed();
         }
         public override GainPoint[] GainPoints(string id) { return new[]{new GainPoint(0,-100),new GainPoint(Level(id),Level(id)-100),new GainPoint(100,0)}; }
-        public override bool Muted(string id) { return false; }
+        readonly HashSet<string> muted=new HashSet<string>();
+        public override bool Muted(string id) { return muted.Contains(id); }
+        public override void SetMuted(string id,bool value) { if (value) muted.Add(id); else muted.Remove(id); }
         public override float Peak(string id) { return Signal; }
         public override string TuningGuard() { return ActiveCall ? "会议保护" : null; }
         public readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -62,15 +65,24 @@ internal sealed partial class AudioPanel
             g.Outputs.Add(new AudioItem { Id = id, Name = name, Flow = 0, State = 1, JackConnected=true });
             return g;
         }
-        public override string Default(int flow,int role) { return flow == 0 ? Roles[role] : null; }
+        public override string Default(int flow,int role) { return flow == 0 ? Roles[role] : MicRoles[role]; }
         public override string[] Outputs() { return (string[])Roles.Clone(); }
         public override string[] Inputs() { return (string[])MicRoles.Clone(); }
         public override void RouteInputs(string[] targets,string[] expected)
         {
             RouteTransaction.Apply(targets,i => MicRoles[i],(i,v) => MicRoles[i]=v,expected);
         }
-        public override SceneSignals Context(List<SmartGroup> groups,string[] roles) { return new SceneSignals { Hour = 12, Communicating = ActiveCall, Foreground = Foreground }; }
-        public override SwitchGuard RouteGuard(string[] roles) { return SwitchGuard.Evaluate(new SceneSignals { Communicating=ActiveCall }); }
+        public override SceneSignals Context(List<SmartGroup> groups,string[] roles,string[] inputRoles=null)
+        {
+            var s=new SceneSignals { Hour=12,Communicating=ActiveCall,Foreground=Foreground };
+            if (VirtualMonitor) s.NoteCapture(true,false,121,121,"Virtual cable");
+            return s;
+        }
+        public override SwitchGuard RouteGuard(string[] roles) {
+            var action=OnNextGuard; OnNextGuard=null;
+            if (action!=null) action();
+            return SwitchGuard.Evaluate(Context(null,roles));
+        }
         public override void RouteOutputs(string[] targets,string[] expected)
         {
             if (RejectRoute) throw new InvalidOperationException("simulated route failure");
@@ -80,9 +92,47 @@ internal sealed partial class AudioPanel
         }
     }
 
+    void SmokeTray()
+    {
+        // WinForms enters Opening with Cancel set when the menu initially has no items.
+        var menu=tray.ContextMenuStrip;
+        var opening=typeof(ToolStripDropDown).GetMethod("OnOpening",BindingFlags.Instance|BindingFlags.NonPublic);
+        if (menu.Items.Count!=0) throw new Exception("First-open test requires an empty tray menu");
+        Action<int,int,Keys,int> check=(primary,alternate,expected,attempts)=>{
+            var keys=new List<Keys>();
+            BindShortcuts(Handle,(window,id,key)=>{
+                if (id==1 && key==Keys.F8 || id==2 && key==Keys.F7) return 0;
+                if (id!=3 || window!=Handle) throw new Exception("Wrong undo command target");
+                keys.Add(key);
+                return key==Keys.F9 ? primary : alternate;
+            });
+            UpdateShortcuts();
+            if (undoKey!=expected || !keys.SequenceEqual(new[]{Keys.F9,Keys.F6}.Take(attempts)))
+                throw new Exception("Unexpected undo registration order");
+            var args=new System.ComponentModel.CancelEventArgs(menu.Items.Count==0);
+            opening.Invoke(menu,new object[]{args});
+            var undo=menu.Items.OfType<ToolStripMenuItem>().Single(item=>item.Text=="撤销最近自动切换");
+            if (args.Cancel || menu.Items[0].Text!="打开音频面板" || menu.Items[menu.Items.Count-1].Text!="退出")
+                throw new Exception("Tray menu cancelled or incomplete");
+            string shortcut=expected==Keys.None ? "" : "Ctrl + Alt + "+expected;
+            if (undo.ShortcutKeyDisplayString!=shortcut || (expected==Keys.None ?
+                !keyUndo.Text.Contains("时间线") || hint.Contains("撤销") :
+                !keyUndo.Text.StartsWith(shortcut) || !hint.Contains(expected+" 撤销")))
+                throw new Exception("Displayed shortcut differs from registration");
+        };
+        check(1409,0,Keys.F6,2);
+        check(1409,1409,Keys.None,2);
+        check(5,0,Keys.None,1);
+        check(0,0,Keys.F9,1);
+        hotOut=hotMic=false; undoKey=Keys.None; UpdateShortcuts();
+        Console.WriteLine("First tray menu, rebuild, F9 priority, F6 fallback, double conflict and non-conflict error passed.");
+    }
+
     internal void SmokeReplay(ReplayAudio device)
     {
         WaitFor(() => hasSnapshot);
+        SmokeTray();
+        WaitFor(() => !gate.Running && !gate.Pending);
         var elapsed = new List<long>();
         preferNew = true; autonomy = 2; tuneEnabled=true;
         for (int i = 0; i < 7; i++)
@@ -96,12 +146,11 @@ internal sealed partial class AudioPanel
             Open(); // A concurrent view refresh used to consume the new output.
             WaitFor(() => device.Roles[1] == "usb");
             elapsed.Add(device.AppliedAt - started);
-            if (device.Scans != oldScans + 1) throw new Exception("burst performed extra scans");
+            if (device.Scans != oldScans + 1) throw new Exception("burst performed extra scans, run "+i+" count "+(device.Scans-oldScans));
             var record = journal.LatestUndo();
             if (record == null || !record.LatencyMs.HasValue || Math.Abs(record.LatencyMs.Value - elapsed.Last()) > 100 || record.Evidence.SkipReason() != null) throw new Exception("decision replay mismatch");
-            Message key = Message.Create(Handle,0x0312,new IntPtr(3),IntPtr.Zero);
-            WndProc(ref key);
-            if (!device.Roles.SequenceEqual(new[] { "old-console","old-music","old-call" })) throw new Exception("F9 undo failed");
+            SmokeKey(3,i%2==0 ? Keys.F6 : Keys.F9);
+            if (!device.Roles.SequenceEqual(new[] { "old-console","old-music","old-call" })) throw new Exception("Hotkey undo failed");
             device.Connected = false;
             bus.Publish(ScanReason.Removed);
             WaitFor(() => groups.Count == 1);
@@ -115,6 +164,26 @@ internal sealed partial class AudioPanel
             elapsed[3],elapsed[0],elapsed[6]);
         tuneEnabled=false;
         SmokeAutonomy(device);
+        tuneEnabled=false; preferNew=false;
+        device.MicRoles=new[]{"desk","desk","desk"};
+        SmokeKey(2,Keys.F7);
+        if (!device.Muted("desk")) throw new Exception("Default microphone mute");
+        SmokeKey(2,Keys.F7);
+        if (device.Muted("desk")) throw new Exception("Default microphone unmute");
+        device.Levels["usb"]=25;
+        if (device.Roles[1]!="old-music") throw new Exception("Unexpected cycle baseline");
+        SmokeKey(1,Keys.F8);
+        if (device.Roles.Any(r=>r!="usb")) throw new Exception("Output cycle to next");
+        SmokeKey(1,Keys.F8);
+        if (device.Roles.Any(r=>r!="old-music") || device.MicRoles.Any(r=>r!="desk"))
+            throw new Exception("Output cycle wrap or input changed");
+        Console.WriteLine("Simulated F7 mute/unmute, F8 cycle and wrap, F6/F9 undo dispatch passed.");
+    }
+
+    void SmokeKey(int id,Keys key)
+    {
+        var msg=Message.Create(Handle,0x0312,new IntPtr(id),new IntPtr(((int)key<<16)|3));
+        WndProc(ref msg);
     }
 
     void SmokeAutonomy(ReplayAudio device)
@@ -128,6 +197,37 @@ internal sealed partial class AudioPanel
             WaitFor(() => groups.Count == 2);
         };
         int writes = device.Writes;
+        ConfirmHighLevel=text=>{ if (!text.Contains("88%")) throw new Exception("confirmation missing level"); return false; };
+        insert(3);
+        if (pendingRoute==null || device.Writes!=writes) throw new Exception("high-level automatic route bypassed confirmation");
+        AcceptOffer();
+        if (journal.LatestUndo()!=null || device.Writes!=writes) throw new Exception("declined offer should not write");
+        device.ActiveCall=true;
+        SetDefault(groups.Single(g=>g.Key=="usb").Outputs[0]);
+        if (device.Writes!=writes || device.Level("usb")!=88) throw new Exception("guarded manual cancel wrote roles or gain");
+        ConfirmHighLevel=text=>{ device.Levels["usb"]=91; return true; };
+        bool stale=false;
+        try { SetDefault(groups.Single(g=>g.Key=="usb").Outputs[0]); } catch (InvalidOperationException) { stale=true; }
+        if (!stale || device.Writes!=writes) throw new Exception("stale high-level consent");
+        ConfirmHighLevel=text=>true;
+        SetDefault(groups.Single(g=>g.Key=="usb").Outputs[0]);
+        if (device.LevelAtRoute!=91 || ramp!=null || device.Writes!=writes+1) throw new Exception("confirmed manual route lost the protected gain");
+        device.Roles=new[]{"old-console","old-music","old-call"};
+        device.ActiveCall=false; device.Levels["usb"]=31; writes=device.Writes;
+        device.VirtualMonitor=true;
+        insert(3);
+        if (device.Writes!=writes || journal.Records().Last().Result!="skipped") throw new Exception("virtual monitor must be observe-only by default");
+        virtualOffers=true; insert(3);
+        if (device.Writes!=writes || pendingRoute==null || pendingRoute.Evidence.Winner().Level!=1)
+            throw new Exception("explicit virtual opt-in cannot authorize automatic writes");
+        var inputSnapshot=device.Inputs();
+        tuneEnabled=true; AcceptOffer();
+        if (!SameRoles(inputSnapshot,device.Inputs()) || device.LevelAtRoute!=31 || ramp!=null || device.Roles[1]!="usb")
+            throw new Exception("virtual offer touched gain or microphone");
+        UndoRoute("test");
+        device.VirtualMonitor=false; virtualOffers=false; tuneEnabled=false;
+        writes=device.Writes;
+        Console.WriteLine("High volume confirmation, manual cancellation, virtual monitor observation and confirmed output-only switch passed.");
         insert(0);
         if (device.Writes != writes || pendingRoute != null || journal.Records().Last().Result != "hint") throw new Exception("L0 wrote or offered");
         insert(1);
@@ -174,7 +274,7 @@ internal sealed partial class AudioPanel
         WaitFor(() => device.Roles[1] == "usb");
         if (!journal.LatestUndo().Evidence.Winner().Recent) throw new Exception("late stereo arrival lost");
         Console.WriteLine("HFP-only connection waited for a later stereo endpoint on the same headset.");
-        UndoRoute("test"); tuneEnabled=true; insert(2);
+        UndoRoute("test"); device.Levels["usb"]=88; tuneEnabled=true; insert(2);
         if (device.LevelAtRoute>12 || ramp==null) throw new Exception("target must be attenuated before automatic route");
         WaitFor(()=>ramp==null);
         if (device.Level("usb")!=35) throw new Exception("cold headphone ceiling and fade");
@@ -207,6 +307,12 @@ internal sealed partial class AudioPanel
             levels.Samples(source.Key),levels.Samples(dest.Key),true,LevelPlanner.Night(DateTime.Now.Hour),DateTime.UtcNow);
         if (plan.Target!=20) throw new Exception("relative gain transfer between two calibrated devices");
         device.Roles=new[]{"old-console","old-music","old-call"};
+        device.AfterLevelWrite=delegate { device.OnNextGuard=delegate { device.Levels["usb"]=47; }; };
+        int priorWrites=device.Writes;
+        insert(2);
+        if (device.Writes!=priorWrites || device.Level("usb")!=47 || !journal.Records().Any(r=>r.ReasonCode=="volume_changed"))
+            throw new Exception("external level during attenuation must win");
+        device.Levels["usb"]=88;
         device.AfterLevelWrite=delegate { device.Roles[2]="external-call"; };
         int beforeWrites=device.Writes;
         insert(2);
@@ -229,10 +335,12 @@ internal sealed partial class AudioPanel
         for (int i = 0; i < 4; i++)
         {
             rail.Index = i; LayoutAll(); Update();
+            if (!status.Visible || status.Top<pages[i].Bottom || !historyButton.Visible)
+                throw new Exception("Feedback must remain accessible on page "+i);
             if (i == UpdatePageIndex)
             {
-                var available = new UpdateResult(UpdateState.Available,"发现新版本 v1.5.0。","v1.5.0") {
-                    Package = new UpdatePackage(1,123,new String('a',64),new Version(1,5,0))
+                var available = new UpdateResult(UpdateState.Available,"发现新版本 v1.8.0。","v1.8.0") {
+                    Package = new UpdatePackage(1,123,new String('a',64),new Version(1,8,0))
                 };
                 updates.ShowRelease(available);
                 if (!updates.Controls.Find("InstallUpdate",true).Any(c => c.Visible && c.Enabled))
@@ -246,10 +354,29 @@ internal sealed partial class AudioPanel
             if (i==0 && (comfortState.Bottom>Math.Min(capLabel.Top,phoneCap.Top) ||
                 Math.Max(capLabel.Bottom,phoneCap.Bottom)>referenceButton.Top || restoreOutput.Bottom>tuneCards[0].Height))
                 throw new Exception("Comfort instructions, headphone ceiling and buttons need separate rows.");
-            if (i==2) modelBox.SelectedItem=presets.First(p=>p.Model=="Sennheiser HD 600");
+            if (i==2) {
+                WaitFor(()=>presets!=null);
+                modelBox.SelectedItem=presets.First(p=>p.Model=="Sennheiser HD 600");
+                if (tuneCards[2].Top+applyEq.Bottom>tunePage.ClientSize.Height || stopAudio.Bottom>tunePage.ClientSize.Height ||
+                    tuneCards[2].Top+apoStatus.Bottom>tunePage.ClientSize.Height || tuneFeedback.Bottom>tunePage.ClientSize.Height)
+                    throw new Exception("EQ actions require scrolling");
+            }
             Update();
             using (var bmp=new Bitmap(Width,Height)) { DrawToBitmap(bmp,new Rectangle(0,0,Width,Height)); bmp.Save(Path.Combine(folder,"tuning-"+i+".png")); }
         }
+        var fullSize=ClientSize;
+        ClientSize=new Size(P(980),P(560));
+        LayoutAll(); Update();
+        if (applyEq.Bottom+tuneCards[2].Top>tunePage.ClientSize.Height || stopAudio.Bottom>tunePage.ClientSize.Height ||
+            tuneFeedback.Bottom>tunePage.ClientSize.Height || filterList.Height<P(64))
+            throw new Exception("Compact EQ controls below viewport");
+        using (var image=new Bitmap(Width,Height)) {
+            DrawToBitmap(image,new Rectangle(0,0,Width,Height)); image.Save(Path.Combine(folder,"compact.png"));
+        }
+        rail.Index=0; LayoutAll(); Update();
+        if (lane[1].Bottom>pages[0].Height || mute[1].Bottom>lane[1].Height || summary.Bottom>pages[0].Height)
+            throw new Exception("Compact window clips a device action");
+        ClientSize=fullSize; rail.Index=TunePageIndex; LayoutAll();
         using (var picker = new ModelPicker(presets, presets.First(p => p.Model == "Sony WH-1000XM4")))
         {
             picker.Show(this); Update(); Application.DoEvents();
@@ -277,6 +404,11 @@ internal sealed partial class AudioPanel
             new AudioItem { Id="usb",Name="USB 耳机",Flow=0 },
             new AudioItem { Id="desk",Name="HECATE G1200",Flow=0 }
         };
+        using (var many=new QuickPanel(Enumerable.Repeat(sample[0],16).ToList(),p=>false,38,false,delegate {},delegate {},delegate {},delegate {})) {
+            var scroll=many.Controls.OfType<Panel>().Single();
+            if (!scroll.AutoScroll || scroll.Controls.Count!=16 || scroll.Controls[15].Bottom<=scroll.Height ||
+                many.Height>Screen.FromPoint(Cursor.Position).WorkingArea.Height) throw new Exception("Long quick list or pinned controls");
+        }
         using (var quickPanel = new QuickPanel(sample,p => p.Id=="desk",38,false,delegate {},delegate {},delegate {},delegate {}))
         {
             quickPanel.Display();

@@ -19,7 +19,7 @@ internal static class SceneSwitchTest
     sealed class PairAudio : PanelAudio
     {
         public string[] Out = { "s","s","s" }, In = { "desk","hf","hf" };
-        public bool FailOutput;
+        public bool FailOutput,StealInput;
         public override string[] Outputs() { return (string[])Out.Clone(); }
         public override string[] Inputs() { return (string[])In.Clone(); }
         public override void RouteInputs(string[] targets,string[] expected)
@@ -28,6 +28,7 @@ internal static class SceneSwitchTest
         }
         public override void RouteOutputs(string[] targets,string[] expected)
         {
+            if (StealInput) In[2]="external";
             if (FailOutput) throw new InvalidOperationException("endpoint removed");
             RouteTransaction.Apply(targets,i => Out[i],(i,v) => Out[i]=v,expected);
         }
@@ -55,6 +56,17 @@ internal static class SceneSwitchTest
         signals = new SceneSignals { Hour=12, SharedBusy=true };
         Check(signals.Classify()=="日常" && signals.Guard()!=null,"unclassified shared stream stays protected");
         var shared = SwitchGuard.Evaluate(signals);
+        var monitor=new SceneSignals { Hour=12,Foreground="游戏" };
+        monitor.NoteCapture(true,false,123,123,"Cable");
+        Check(monitor.Classify()=="游戏" && monitor.Guard()!=null && SwitchGuard.Evaluate(monitor).Code=="virtual_monitor"
+            && SwitchGuard.Evaluate(monitor).MaxLevel==1,"non-default virtual system input permits only confirmation");
+        monitor.NoteCapture(false,false,100,123,"Mic");
+        Check(SwitchGuard.Evaluate(monitor).Blocked && monitor.CaptureLabel=="Mic","a second input wins over a monitor");
+        foreach(var owner in new uint[]{0,72,123}) {
+            var busy=new SceneSignals();
+            busy.NoteCapture(true,owner==123,owner,123,"Audio");
+            Check(SwitchGuard.Evaluate(busy).Blocked,"unknown owner, app and default virtual inputs remain protected");
+        }
         Check(shared.MaxLevel == 1 && shared.Code == "shared_playback","unclassified playback permits confirmation");
         signals.Capturing = true;
         Check(SwitchGuard.Evaluate(signals).Blocked,"simultaneous capture still blocks a confirmed offer");
@@ -100,6 +112,7 @@ internal static class SceneSwitchTest
 
         var quick=new SceneTracker(500,2000);
         quick.Observe("音乐",0); quick.Observe("专注",1400);
+        Check(quick.NextCheck==2000,"next check uses later of debounce and minimum dwell");
         Check(!quick.Observe("专注",1900) && quick.Observe("专注",2000),"custom dwell and confirmation times");
         var immediateScene=new SceneTracker(0,0); immediateScene.Observe("音乐",0);
         Check(immediateScene.Observe("专注",1),"explicit zero dwell");
@@ -146,6 +159,22 @@ internal static class SceneSwitchTest
         records.Add(immediate);
         Check(RouteTrust.From(records,"a","音乐",now.AddMinutes(1)).Level==1,"immediate undo demotes without positive credit");
 
+        var alternating=Enumerable.Range(0,6).Select(i=>Action("manual",i%2==0?"A":"B","日常",now.AddSeconds(-90+5*i))).ToArray();
+        Check(RouteTrust.From(alternating,"A","日常",now).Preference==0,"short auditions confer no preference");
+        Check(RouteTrust.From(alternating,"B","日常",now).Preference==8,"only last sustained choice credited");
+        alternating.Last().ObservedSeconds=0;
+        Check(RouteTrust.From(alternating,"B","日常",now.AddDays(1)).Preference==0,"a closed panel cannot fabricate verified retention");
+        alternating.Last().ObservedSeconds=31;
+        Check(RouteTrust.From(alternating,"B","日常",now).Preference==8,"verified retention is positive");
+        var stableManual=Enumerable.Range(1,4).Select(i=>Action("manual","A","日常",now.AddMinutes(-i))).ToList();
+        Check(RouteTrust.From(stableManual,"A","日常",now).Level==2,"manual actions alone cannot grant silent switching");
+        var mixed=new[]{Action("applied","A","日常",now.AddMinutes(-2)), Action("manual","B","音乐",now.AddSeconds(-105))};
+        Check(RouteFeedback.From(mixed,"A","日常",now).Kept==0,"cross-scene quick switching is not retention");
+        var confirmed=Enumerable.Range(1,4).Select(i=>Action("applied","A","日常",now.AddMinutes(-i))).ToList();
+        foreach(var c in confirmed) c.Source="执行建议";
+        Check(RouteTrust.From(confirmed,"A","日常",now).Level==2 && RouteFeedback.From(confirmed,"A","日常",now).Kept==0,
+            "explicit confirmations are separate from autonomous successes");
+
         var bt = new SmartGroup { Kind="Bluetooth",Key="bt" };
         bt.Inputs.Add(new AudioItem { Id="hf-in" });
         bt.Outputs.Add(new AudioItem { Id="hf", Name="Hands-Free AG Audio" });
@@ -166,6 +195,14 @@ internal static class SceneSwitchTest
         pair.FailOutput=true; refused=false;
         try { pair.RoutePair(outputs,previous,inputs,original); } catch (InvalidOperationException) { refused=true; }
         Check(refused && pair.In.SequenceEqual(original) && pair.Out.SequenceEqual(previous),"second flow failure restores first");
+        pair.StealInput=true; refused=false;
+        try { pair.RoutePair(outputs,previous,inputs,original); } catch (InvalidOperationException) { refused=true; }
+        Check(refused && pair.In.SequenceEqual(new[]{"desk","hf","external"}),"paired rollback restores only owned input roles");
+        pair.FailOutput=false; pair.In=(string[])original.Clone(); refused=false;
+        try { pair.RoutePair(outputs,previous,inputs,original); } catch (InvalidOperationException) { refused=true; }
+        Check(refused && pair.In.SequenceEqual(new[]{"desk","hf","external"}) && pair.Out.SequenceEqual(previous),
+            "recheck the microphone after committing playback");
+        pair.StealInput=false; pair.In=(string[])original.Clone();
         pair.FailOutput=false; pair.RoutePair(outputs,previous,inputs,original);
         pair.In[2]="outside"; refused=false;
         try { pair.RoutePair(previous,outputs,original,inputs); } catch (InvalidOperationException) { refused=true; }

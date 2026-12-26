@@ -5,6 +5,7 @@ internal sealed class MicSpectrum
 {
     const int Bands=24;
     readonly int N,rate;
+    internal int NarrowToneHz { get; private set; }
     internal int ToneHz { get; private set; }
     readonly double[] real,imag,window;
     readonly int[] band;
@@ -53,6 +54,8 @@ internal sealed class MicSpectrum
             if (power>maximum) { maximum=power; peak=k; }
         }
         int hz=(int)Math.Round(peak*(double)rate/N);
+        NarrowToneHz=hz>=120 && hz<=5000 && peak>=2 && peak+2<band.Length &&
+            BinPower(peak-2)+BinPower(peak-1)+maximum+BinPower(peak+1)+BinPower(peak+2)>.92*total ? hz : 0;
         ToneHz=hz>=400 && hz<=2000 && peak+1<band.Length &&
             BinPower(peak-1)+maximum+BinPower(peak+1)>.6*total ? hz : 0;
         return energy;

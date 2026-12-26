@@ -7,7 +7,7 @@ internal sealed class ScanGate
 {
     readonly long quiet, longest;
     bool pending, running;
-    long firstRequest, lastRequest;
+    long firstRequest, due;
 
     public ScanGate(long quietMs, long longestWaitMs)
     {
@@ -18,16 +18,18 @@ internal sealed class ScanGate
     public bool Pending { get { return pending; } }
     public bool Running { get { return running; } }
 
-    public void Request(long now)
+    public void Request(long now) { Request(now,quiet); }
+    public void Request(long now,long settleMs)
     {
-        if (!pending) { pending = true; firstRequest = now; }
-        lastRequest = now;
+        if (settleMs<0 || settleMs>longest) throw new ArgumentOutOfRangeException("settleMs");
+        if (!pending) { pending=true; firstRequest=now; due=now; }
+        due=Math.Min(firstRequest+longest,Math.Max(due,now+settleMs));
     }
     // True when a scan should start now. The caller must call End when that scan finishes.
     public bool TryBegin(long now)
     {
         if (running || !pending) return false;
-        if (now - lastRequest < quiet && now - firstRequest < longest) return false;
+        if (now < due) return false;
         pending = false; running = true;
         return true;
     }
@@ -35,12 +37,11 @@ internal sealed class ScanGate
     public void Refresh(long now)
     {
         if (pending) return;
-        Request(now);
-        lastRequest = now - quiet;
+        Request(now,0);
     }
     public int Delay(long now)
     {
-        long wait=pending ? Math.Min(quiet-(now-lastRequest),longest-(now-firstRequest)) : quiet;
+        long wait=pending ? due-now : quiet;
         return (int)Math.Max(1,Math.Min(Int32.MaxValue,wait));
     }
     public void End() { running = false; }
