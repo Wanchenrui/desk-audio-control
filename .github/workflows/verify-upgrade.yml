@@ -1,0 +1,35 @@
+name: Verify published DeskAudio upgrades
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Expected latest stable tag
+        type: string
+        required: true
+        default: v1.7.0
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    if: github.repository == 'Wanchenrui/desk-audio-control' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        source: [v1.2.0, v1.3.0, v1.4.0, v1.5.0, v1.6.0, v1.6.1]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Upgrade using the published client and check again
+        if: matrix.source != inputs.target
+        shell: pwsh
+        env:
+          FROM_TAG: ${{ matrix.source }}
+          TO_TAG: ${{ inputs.target }}
+        run: ./tests/ReleaseUpgrade.ps1 -From $env:FROM_TAG -To $env:TO_TAG
