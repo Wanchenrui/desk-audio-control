@@ -8,16 +8,19 @@ internal sealed partial class AudioPanel
 {
     void UndoRoute(string source)
     {
+        cycleRead=null;
+        if (switching) throw new InvalidOperationException("请等当前设备切换完成。");
         var last = journal.LatestUndo();
         if (last == null) throw new InvalidOperationException("没有可以撤销的自动切换。");
         var result = DecisionRecord.Create(source,last.Candidates,"恢复切换前的默认角色","undone");
-        StopLanding();
         try { audio.Restore(last); }
         catch (Exception e)
         {
             journal.Add(DecisionRecord.Create(source,last.Candidates,e.Message,"undo-failed"));
             throw;
         }
+        StopLanding();
+        watchUntil[0]=watchUntil[1]=0; checkRolesAt=Int64.MaxValue;
         actionRevision++; quietUntil = clock.ElapsedMilliseconds + 30000; defaultOut = last.Before[1];
         expectedOutputs = last.Before;
         if (last.InputBefore != null) { expectedInputs = last.InputBefore; defaultIn = expectedInputs[1]; }
@@ -30,7 +33,7 @@ internal sealed partial class AudioPanel
         ShowRoute(NameFor(defaultOut,0), defaultOut,false);
     }
 
-    void ShowRoute(string name,string endpoint,bool canUndo)
+    void ShowRoute(string name,string endpoint,bool canUndo,int flow=0)
     {
         if (RouteOverlay.FullScreen())
         {
@@ -41,7 +44,7 @@ internal sealed partial class AudioPanel
         if (overlay != null) overlay.Dispose();
         int volume = -1;
         try { volume = audio.Level(endpoint); } catch (Exception) { }
-        overlay = new RouteOverlay(name,volume,canUndo ? (Action)(() => Act(() => UndoRoute("屏幕提示"))) : null);
+        overlay = new RouteOverlay(name,volume,canUndo ? (Action)(() => Act(() => UndoRoute("屏幕提示"))) : null,"撤销",flow);
         overlay.Display();
     }
 
@@ -70,9 +73,9 @@ internal sealed partial class AudioPanel
     {
         switch (value)
         {
-            case "tuned": return "声音调优";
+            case "tuned": return "调音";
             case "hint": return "仅提醒";
-            case "offer": return "待确认的切换建议";
+            case "offer": return "建议切换";
             case "scene": return "场景变化";
             case "connected": return "接入";
             case "removed": return "断开";
@@ -80,7 +83,7 @@ internal sealed partial class AudioPanel
             case "input": return "输入变化";
             case "anomaly": return "设备异常";
             case "prepared": return "准备切换";
-            case "role": return "角色变化";
+            case "role": return "通话变更";
             case "applied": return "已自动切换";
             case "manual": return "手动切换";
             case "skipped": return "保留原设备";
@@ -91,73 +94,142 @@ internal sealed partial class AudioPanel
         }
     }
 
+    static bool RouteProblem(DecisionRecord r)
+    {
+        return r.Result=="failed" || r.Result=="undo-failed" || r.Result=="anomaly";
+    }
+    static bool MatchesView(DecisionRecord r,int filter)
+    {
+        if (filter==1) return r.Result=="manual" || r.Result=="applied" || r.Result=="input" || r.Result=="role" ||
+            r.Result=="undone" || r.Result=="corrected" || RouteProblem(r);
+        if (filter==2) return r.Result=="skipped";
+        return filter==0 || RouteProblem(r);
+    }
+    static string RecordTitle(DecisionRecord r)
+    {
+        if (r.Result=="applied" && !ChoiceHistory.Automatic(r)) return "确认后切换";
+        if (r.Result=="manual" && r.Source=="Windows") return "系统切换";
+        return Outcome(r.Result);
+    }
+    static string RecordNote(DecisionRecord r)
+    {
+        if (r.Result=="skipped") {
+            switch (r.ReasonCode) {
+                case "virtual_monitor": return "虚拟线路正在使用";
+                case "away": return "离开期间保留原设备";
+                case "capture": return "正在录音";
+                case "call": return "正在通话";
+                case "quiet_period": return "刚刚切换或调整过音量";
+            }
+        }
+        return r.Reason ?? "";
+    }
+    static string RecordDetails(DecisionRecord r)
+    {
+        var when=r.Utc.ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss");
+        return when+"    "+RecordTitle(r)+(String.IsNullOrWhiteSpace(r.Scene) ? "" : "    "+r.Scene)+
+            (String.IsNullOrWhiteSpace(r.Source) ? "" : "    "+SourceName(r.Source))+
+            (r.LatencyMs.HasValue ? "    "+r.LatencyMs+" ms" : "")+
+            (String.IsNullOrWhiteSpace(r.Candidates) ? "" : "\r\n"+r.Candidates);
+    }
+
     void ShowDecisions()
     {
-        using (var dialog = new Form { Text = "活动时间线", Font = Theme.Face(9f), ForeColor = Theme.Ink,
-            BackColor = Theme.Window, StartPosition = FormStartPosition.CenterScreen,
-            Size = new Size(P(1040),P(510)), MinimumSize = new Size(P(580),P(300)) })
-        {
-            var list = new ListView { View = View.Details, FullRowSelect = true, Dock = DockStyle.Fill,
-                AccessibleName = "最近 30 天的活动时间线", ShowItemToolTips = true, HideSelection = false, BackColor = Theme.Surface, ForeColor = Theme.Ink };
-            list.HandleCreated += delegate { Theme.Native(list, true); };
-            // The system header keeps dark text in dark mode, so the header and the cells are drawn with the theme colors.
-            list.OwnerDraw = true;
-            list.DrawItem += delegate { };
-            list.DrawColumnHeader += (o, h) => {
-                using (var back = new SolidBrush(Theme.SurfaceHi)) h.Graphics.FillRectangle(back, h.Bounds);
-                using (var line = new Pen(Theme.Border)) h.Graphics.DrawLine(line, h.Bounds.Left, h.Bounds.Bottom - 1, h.Bounds.Right, h.Bounds.Bottom - 1);
-                TextRenderer.DrawText(h.Graphics, h.Header.Text, list.Font, new Rectangle(h.Bounds.X + P(6), h.Bounds.Y, Math.Max(0, h.Bounds.Width - P(8)), h.Bounds.Height), Theme.Ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        var area=Screen.FromControl(this).WorkingArea;
+        using (var dialog=new DpiWindow(this) {
+            Text="切换记录", Icon=Icon, Font=Theme.Face(this,9.5f), AutoScaleMode=AutoScaleMode.None,
+            ForeColor=Theme.Ink, BackColor=Theme.Window, KeyPreview=true, ShowInTaskbar=false,
+            StartPosition=Visible ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen,
+            ClientSize=new Size(Math.Min(P(980),area.Width-P(40)),Math.Min(P(558),area.Height-P(60)))
+        }) {
+            Func<int,int> dip=n=>Theme.Px(dialog,n);
+            dialog.MinimumSize=new Size(Math.Min(dialog.Width,dip(656)),Math.Min(dialog.Height,dip(380)));
+            var list=new DetailTable(dialog,"最近 30 天的切换记录");
+            dialog.Controls.Add(list);
+            list.Columns.Add("时间",dip(140)); list.Columns.Add("结果",dip(125)); list.Columns.Add("设备");
+            list.Columns.Add("原因"); list.Columns.Add("场景",dip(78));
+            var totals=Cap(dialog,"",9.5f,false,Tone.Muted);
+            var summaryText=Cap(dialog,"",9.5f,false,Tone.Ink);
+            var empty=Cap(dialog,"",10f,false,Tone.Muted);
+            empty.Align=ContentAlignment.MiddleCenter;
+            empty.BackColor=Theme.Surface;
+            empty.BringToFront();
+            var filters=new[]{"全部记录","设备切换","保留原设备","异常与失败"};
+            int filter=0;
+            var pick=new PillButton { Kind=ButtonLook.Menu, Text=filters[0], AccessibleName="筛选切换记录" };
+            dialog.Controls.Add(pick);
+            PillButton inspect=null,undo=null;
+            bool filling=false;
+            Action selected=delegate {
+                if (filling) return;
+                var row=list.SelectedItems.Count>0 ? list.SelectedItems[0].Tag as DecisionRecord : null;
+                inspect.Enabled=row!=null;
+                summaryText.Text=row==null ? "" : RecordDetails(row).Replace("\r\n","    ");
             };
-            list.DrawSubItem += (o, c) => {
-                var box = c.Bounds;
-                if (c.ColumnIndex == 0) box.Width = list.Columns[0].Width;
-                using (var back = new SolidBrush(c.Item.Selected ? Theme.AccentSoft : Theme.Surface)) c.Graphics.FillRectangle(back, box);
-                TextRenderer.DrawText(c.Graphics, c.SubItem.Text, list.Font, new Rectangle(box.X + P(6), box.Y, Math.Max(0, box.Width - P(8)), box.Height), Theme.Ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            };
-            list.Columns.Add("时间",P(122)); list.Columns.Add("场景",P(60)); list.Columns.Add("结果",P(125)); list.Columns.Add("候选设备",P(150));
-            list.Columns.Add("原因",P(228)); list.Columns.Add("触发源",P(105)); list.Columns.Add("决策 / 回读",P(106));
-            var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = P(50), Padding = new Padding(P(5)) };
-            var totals = new Label { Dock = DockStyle.Top, Height = P(36), Padding = new Padding(P(8)), ForeColor = Theme.Muted };
-            Action refresh = delegate {
-                var records = journal.Records();
+            list.SelectedIndexChanged+=delegate { selected(); };
+            Action refresh=delegate {
+                var records=journal.Records();
                 var history=new ChoiceHistory(records,DateTime.UtcNow);
                 var week=history.Rows.Where(r=>r.Utc.ToUniversalTime()>=history.Now.AddDays(-7)).ToList();
                 var auto=week.Where(ChoiceHistory.Automatic).ToList();
                 int corrected=auto.Count(history.Corrected);
                 int kept=auto.Count(r=>history.Settled(r) && !history.Corrected(r));
                 int confirms=week.Count(r=>r.Result=="applied" && !ChoiceHistory.Automatic(r));
-                int protectedCount=week.Count(r=>r.Result=="skipped" && r.ReasonCode=="capture");
-                totals.Text="近 7 天    自动 "+auto.Count+"    确认执行 "+confirms+"    录音保护 "+protectedCount+
-                    (auto.Count==0 ? "    暂无自动切换样本" : "    保留满 30 秒且未改选 "+kept+"    撤销或改选 "+corrected);
-                string selected = list.SelectedItems.Count == 0 ? null : ((DecisionRecord)list.SelectedItems[0].Tag).Id;
+                int protection=week.Count(r=>r.Result=="skipped");
+                totals.Text="近 7 天    自动切换 "+auto.Count+" 次    确认后切换 "+confirms+" 次    保留原设备 "+protection+" 次"+
+                    (auto.Count==0 ? "" : "    保持 30 秒 "+kept+" 次    撤销或改选 "+corrected+" 次");
+                undo.Enabled=DecisionJournal.UndoCandidate(records)!=null;
+                string prior=list.SelectedItems.Count==0 ? null : ((DecisionRecord)list.SelectedItems[0].Tag).Id;
+                int top=list.Items.Count==0 || !list.IsHandleCreated || list.TopItem==null ? 0 : list.TopItem.Index;
+                int index=0;
+                filling=true;
                 list.BeginUpdate();
                 try {
-                list.Items.Clear();
-                foreach (var r in Enumerable.Reverse(records))
-                    list.Items.Add(new ListViewItem(new[] { r.Utc.ToLocalTime().ToString("MM-dd HH:mm:ss"),
-                        r.Scene ?? "",r.Result=="applied" && !ChoiceHistory.Automatic(r) ? "确认执行" : Outcome(r.Result),
-                        r.Candidates,r.Reason,SourceName(r.Source),r.Timing!=null ?
-                        r.Timing.DecisionMs+" / "+(r.Timing.ReadbackMs.HasValue ? r.Timing.ReadbackMs+" ms" : "—") :
-                        r.LatencyMs.HasValue ? r.LatencyMs+" ms" : "" }) { Tag = r, ToolTipText = r.Reason }).Selected = r.Id == selected;
-                } finally { list.EndUpdate(); }
+                    list.Items.Clear();
+                    foreach (var r in Enumerable.Reverse(records).Where(r=>MatchesView(r,filter))) {
+                        var item=new ListViewItem(new[]{ r.Utc.ToLocalTime().ToString("MM-dd  HH:mm:ss"),RecordTitle(r),
+                            r.Candidates ?? "",RecordNote(r),r.Scene ?? "" }) {
+                            Tag=r,ToolTipText=RecordDetails(r)+"\r\n"+r.Reason,UseItemStyleForSubItems=false
+                        };
+                        foreach (ListViewItem.ListViewSubItem cell in item.SubItems) cell.ForeColor=Theme.Ink;
+                        item.SubItems[0].ForeColor=item.SubItems[4].ForeColor=Theme.Muted;
+                        if (RouteProblem(r)) item.SubItems[1].ForeColor=Theme.Bad;
+                        if (r.Id==prior) index=list.Items.Count;
+                        list.Items.Add(item);
+                    }
+                    if (list.Items.Count>0) {
+                        list.Items[index].Selected=true; list.Items[index].Focused=true;
+                    }
+                } finally { list.EndUpdate(); filling=false; }
+                if (index>0 && top>0) list.TopItem=list.Items[Math.Min(top,list.Items.Count-1)];
+                empty.Text=filter==0 ? "近 30 天没有切换记录" : "近 30 天没有这类记录";
+                empty.Visible=list.Items.Count==0;
+                selected();
             };
-            Action<string,Action> add = (label, action) => {
-                var button = new Button { Text = label, AutoSize = true, Height = P(30), UseVisualStyleBackColor = false, FlatStyle = FlatStyle.Flat, BackColor = Theme.SurfaceHi, ForeColor = Theme.Ink };
-                button.Click += delegate {
-                    try { action(); refresh(); }
-                    catch (Exception e) { MessageBox.Show(dialog,e.Message,"决策记录"); }
+            pick.Click+=delegate {
+                ThemedMenu.Choose(pick,filters,filter,n=>{
+                    filter=n; pick.Text=filters[n]; list.SelectedIndices.Clear(); refresh();
+                    if (list.Items.Count>0) list.Items[0].EnsureVisible();
+                });
+            };
+            Func<string,ButtonLook,Action,PillButton> add=(label,style,action)=>{
+                var button=new PillButton { Kind=style,Text=label,AccessibleName=label };
+                button.Click+=delegate {
+                    try { action(); }
+                    catch(Exception e) { MessageBox.Show(dialog,e.Message,"切换记录",MessageBoxButtons.OK,MessageBoxIcon.Warning); }
                 };
-                bar.Controls.Add(button);
+                dialog.Controls.Add(button);
+                return button;
             };
-            add("撤销自动切换", () => UndoRoute("决策记录"));
-            add("查看 / 回放原因", delegate {
-                if (list.SelectedItems.Count == 0) throw new InvalidOperationException("请先选择一条活动记录。");
-                var record = list.SelectedItems[0].Tag as DecisionRecord;
+            undo=add("撤销自动切换",ButtonLook.Ghost,()=>UndoRoute("切换记录"));
+            undo.AccessibleDescription="撤销最近一次可恢复的自动切换，与选中的记录无关";
+            inspect=add("查看详情",ButtonLook.Soft,delegate {
+                if (list.SelectedItems.Count==0) return;
+                var record=list.SelectedItems[0].Tag as DecisionRecord;
+                string heading=RecordDetails(record)+"\n\n";
                 string stay=record.ObservedSeconds.HasValue ? (record.ObservedSeconds>=30 ?
                     "\n已在 "+record.ObservedSeconds+" 秒后再次确认默认输出" : "\n尚无满 30 秒的复核记录") : "";
-                if (record.Evidence==null) { MessageBox.Show(dialog,record.Reason+stay,"事件详情"); return; }
+                if (record.Evidence==null) { MessageBox.Show(dialog,heading+record.Reason+stay,"切换详情"); return; }
                 string replay = record.Evidence.Explain()+stay;
                 if (record.Evidence.Ranked != null)
                 {
@@ -183,17 +255,42 @@ internal sealed partial class AudioPanel
                 if (t != null) replay += "\n距通知（ms） · 开始扫描 " + t.ScanStartMs + " · 完成扫描 " + t.ScanEndMs +
                     " · 决策 " + t.DecisionMs + " · 写入 " + (t.WriteMs.HasValue ? t.WriteMs.ToString() : "—") +
                     " · 读回 " + (t.ReadbackMs.HasValue ? t.ReadbackMs.ToString() : "—");
-                MessageBox.Show(dialog,replay,"离线回放");
+                MessageBox.Show(dialog,heading+replay,"切换详情");
             });
-            add("导出…", delegate { using (var file = new SaveFileDialog { Filter = "JSON 文件|*.json", FileName = "DeskAudio-decisions.json" })
-                if (file.ShowDialog(dialog) == DialogResult.OK) journal.Export(file.FileName); });
-            add("导入…", delegate { using (var file = new OpenFileDialog { Filter = "JSON 文件|*.json" })
-                if (file.ShowDialog(dialog) == DialogResult.OK) journal.Import(file.FileName); });
-            add("清除记录…", delegate { if (MessageBox.Show(dialog,"清除本机决策记录和撤销历史？","决策记录",
-                MessageBoxButtons.OKCancel) == DialogResult.OK) journal.Clear(); });
-            dialog.Controls.Add(list); dialog.Controls.Add(totals); dialog.Controls.Add(bar);
+            list.ItemActivate+=delegate { inspect.PerformClick(); };
+            var save=add("导出…",ButtonLook.Link,delegate {
+                using (var file=new SaveFileDialog { Filter="JSON 文件|*.json",FileName="DeskAudio-decisions.json" })
+                    if (file.ShowDialog(dialog)==DialogResult.OK) journal.Export(file.FileName);
+            });
+            var import=add("导入…",ButtonLook.Link,delegate {
+                using (var file=new OpenFileDialog { Filter="JSON 文件|*.json" })
+                    if (file.ShowDialog(dialog)==DialogResult.OK) journal.Import(file.FileName);
+            });
+            var clear=add("清除记录…",ButtonLook.Link,delegate {
+                if (MessageBox.Show(dialog,"清除本机的切换记录和撤销历史？","切换记录",MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.OK) journal.Clear();
+            });
+            Action layout=delegate {
+                int w=dialog.ClientSize.Width,h=dialog.ClientSize.Height,x=dip(18);
+                pick.SetBounds(x,dip(12),dip(152),dip(34));
+                totals.SetBounds(pick.Right+dip(18),dip(12),Math.Max(0,w-pick.Right-dip(34)),dip(34));
+                list.SetBounds(0,dip(58),w,Math.Max(0,h-dip(154)));
+                int free=w-list.Columns[0].Width-list.Columns[1].Width-list.Columns[4].Width-SystemInformation.VerticalScrollBarWidth-dip(2);
+                list.Columns[2].Width=Math.Max(dip(120),free*2/5); list.Columns[3].Width=Math.Max(dip(126),free-list.Columns[2].Width);
+                empty.SetBounds(0,list.Top+dip(35),w,Math.Max(0,list.Height-dip(40)));
+                summaryText.SetBounds(x,h-dip(93),w-2*x,dip(34));
+                int y=h-dip(51),bh=dip(34);
+                inspect.SetBounds(x,y,dip(108),bh);
+                undo.SetBounds(inspect.Right+dip(10),y,dip(142),bh);
+                clear.SetBounds(w-x-dip(100),y,dip(100),bh);
+                import.SetBounds(clear.Left-dip(82),y,dip(78),bh);
+                save.SetBounds(import.Left-dip(80),y,dip(78),bh);
+            };
+            dialog.Resize+=delegate { layout(); };
+            dialog.KeyDown+=(o,e)=>{ if (e.KeyCode==Keys.Escape) { dialog.Close(); e.Handled=true; } };
+            layout();
             try { refresh(); }
-            catch (Exception e) { list.Items.Add("记录无法读取 · " + e.Message); }
+            catch(Exception error) { inspect.Enabled=undo.Enabled=false; empty.Visible=true; empty.Text="无法读取记录。"+error.Message; }
             bool queued = false;
             Action onChange = delegate {
                 if (queued || dialog.IsDisposed || !dialog.IsHandleCreated) return;

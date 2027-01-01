@@ -63,7 +63,7 @@ internal sealed class EqTable : Panel
         int head = Head, line = Line, width = ClientSize.Width, pad = (int)(10 * k);
         int right = width - pad, qLeft = right - (int)(48 * k);
         int barLeft = (int)(266 * k), barRight = qLeft - (int)(10 * k);
-        var body = Theme.Face(9f); var strong = Theme.Face(9f, FontStyle.Bold);
+        var body = Theme.Face(this,9f); var strong = Theme.Face(this,9f, FontStyle.Bold);
         int y = head + AutoScrollPosition.Y;
 
         Theme.Draw(g, "前置增益", body, Cell(10, 120, y, line, k), Theme.Muted, TextFormatFlags.Left);
@@ -91,7 +91,7 @@ internal sealed class EqTable : Panel
 
         // The header is drawn last so rows scroll underneath it.
         using (var back = new SolidBrush(Theme.Surface)) g.FillRectangle(back, 0, 0, width, head);
-        var cap = Theme.Face(8.5f);
+        var cap = Theme.Face(this,8.5f);
         Theme.Draw(g, "#", cap, Cell(10, 24, 0, head, k), Theme.Muted, TextFormatFlags.Left);
         Theme.Draw(g, "类型", cap, Cell(36, 76, 0, head, k), Theme.Muted, TextFormatFlags.Left);
         Theme.Draw(g, "频率", cap, Cell(112, 72, 0, head, k), Theme.Muted, TextFormatFlags.Right);

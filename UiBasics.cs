@@ -26,6 +26,8 @@ internal sealed class Caption : UiControl
 {
     Tone tone = Tone.Ink;
     public float Pt = 9f;
+    public bool Numeric;
+    public Color FixedInk;
     public bool Bold, Wrap, TopAligned;
     public ContentAlignment Align = ContentAlignment.MiddleLeft;
     public Tone Role { get { return tone; } set { if (tone != value) { tone = value; Invalidate(); } } }
@@ -35,8 +37,8 @@ internal sealed class Caption : UiControl
         var flags = Align == ContentAlignment.MiddleRight ? TextFormatFlags.Right :
                     Align == ContentAlignment.MiddleCenter ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left;
         if (Wrap) flags |= TextFormatFlags.WordBreak;
-        Theme.Draw(e.Graphics, Text, Theme.Face(Pt, Bold ? FontStyle.Bold : FontStyle.Regular), ClientRectangle,
-                   Enabled ? Theme.Pick(tone) : Theme.Muted, flags, !TopAligned);
+        Theme.Draw(e.Graphics, Text, Numeric ? Theme.Number(this,Pt) : Theme.Face(this,Pt, Bold ? FontStyle.Bold : FontStyle.Regular), ClientRectangle,
+                   FixedInk.IsEmpty ? (Enabled ? Theme.Pick(tone) : Theme.Muted) : FixedInk, flags, !TopAligned);
     }
 }
 
@@ -44,7 +46,7 @@ internal sealed class Caption : UiControl
 internal class Card : UiControl
 {
     bool selected;
-    public float Radius = 14f;
+    public float Radius = 5f;
     public bool Selected { get { return selected; } set { if (selected != value) { selected = value; Invalidate(true); } } }
     public Card() { SetStyle(ControlStyles.Selectable, false); TabStop = false; }
     protected override void OnPaint(PaintEventArgs e)
@@ -56,26 +58,24 @@ internal class Card : UiControl
     }
 }
 
-// Small status pill. Call Fit() after changing Text to size it.
+// Shortcut key label.
 internal sealed class Chip : UiControl
 {
     Tone tone = Tone.Muted;
-    public bool Dot;
     public Tone Role { get { return tone; } set { if (tone != value) { tone = value; Invalidate(); } } }
     public Chip() { SetStyle(ControlStyles.Selectable, false); TabStop = false; }
     public void Fit()
     {
         float k = Theme.K(this);
-        Width = Theme.Measure(Text, Theme.Face(8.5f)) + (int)((Dot ? 32 : 22) * k);
+        Width = Theme.Measure(Text, Theme.Face(this,8.5f)) + (int)(22 * k);
         Height = (int)(22 * k);
     }
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; Theme.Quality(g); float k = Theme.K(this);
         Color c = Theme.Pick(tone);
-        Theme.Fill(g, new RectangleF(0, 0, Width, Height), Height / 2f, Theme.Mix(Theme.Surface, c, Theme.Dark ? 0.3f : 0.14f));
-        int pad = (int)((Dot ? 22 : 11) * k);
-        if (Dot) using (var b = new SolidBrush(c)) g.FillEllipse(b, 11 * k, (Height - 7 * k) / 2f, 7 * k, 7 * k);
-        Theme.Draw(g, Text, Theme.Face(8.5f), new Rectangle(pad, 0, Math.Max(0, Width - pad - (int)(9 * k)), Height), c, TextFormatFlags.Left);
+        Theme.Fill(g, new RectangleF(0, 0, Width, Height), 3*k, Theme.SurfaceHi);
+        int pad = (int)(11 * k);
+        Theme.Draw(g, Text, Theme.Face(this,8.5f), new Rectangle(pad, 0, Math.Max(0, Width - pad - (int)(9 * k)), Height), c, TextFormatFlags.Left);
     }
 }

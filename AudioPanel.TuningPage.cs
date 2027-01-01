@@ -14,11 +14,12 @@ internal sealed partial class AudioPanel
         public AudioItem Port;
         public override string ToString() { return (Port.Name??"").IndexOf(Group.Name,StringComparison.OrdinalIgnoreCase)>=0 ? Port.Name : Group.Name+" · "+Port.Name; }
     }
-    readonly string[] tuningTabs={"等响与柔着陆","麦克风医生","EQ 推荐"};
+    readonly string[] tuningTabs={"音量与淡入","麦克风检查","耳机 EQ"};
     readonly PillButton[] tuningNav=new PillButton[3];
-    readonly Card[] tuneCards=new Card[3];
+    readonly Surface[] tuneCards=new Surface[3];
+    readonly EqPlot eqPlot=new EqPlot();
     readonly ComboBox outputBox=new ComboBox(), inputBox=new ComboBox(), modelBox=new ComboBox();
-    Caption tuningTitle,portLabel,tuneFeedback,comfortState,doctorText,modelStatus;
+    Caption comfortHeading,micHeading,portLabel,tuneFeedback,comfortState,doctorText,modelStatus;
     PillButton referenceButton,learnButton,forgetButton,restoreOutput,diagnoseButton,repairButton,restoreInput,listenA,listenB,exportEq,stopAudio,pickModel,portButton;
     ToggleSwitch enableLanding;
     EqTable filterList;
@@ -68,61 +69,77 @@ internal sealed partial class AudioPanel
         };
         parent.Controls.Add(button); return button;
     }
-    bool tuneHint=true;
-    void UpdateTuneHint()
+    long nextTunePoll,tuneHintAt;
+    void UpdateTuneHint(SwitchGuard guard)
     {
-        if (!tuneHint || tuningJob!=null || observed==null) return;
-        var guard=SwitchGuard.Evaluate(observed);
-        string message=guard.Reason==null ? (tuneTab==2 ? "滚动表格可查看全部滤波器。试听前请确认实物型号和播放音量。" :
-            "调优过程中按 Esc 可随时停止。") :
-            (guard.Code=="virtual_monitor" ? "虚拟输入有活动会话" : guard.Reason)+
-            (observed.CaptureLabel==null ? "" : " · "+observed.CaptureLabel)+"。调优受保护，结束占用后按 F5 刷新。";
-        tuneFeedback.Role=guard.Reason==null ? Tone.Muted : Tone.Warn;
+        if (tuningJob!=null || clock.ElapsedMilliseconds<tuneHintAt) return;
+        bool warning=true;
+        string message;
+        switch(guard==null ? "checking" : guard.Code) {
+            case "checking": message="正在检查设备占用…"; break;
+            case "away": message="离开期间，试听和录音检查已暂停。"; break;
+            case "virtual_monitor": message="虚拟线路"+(String.IsNullOrEmpty(observed.CaptureLabel) ? "" : " "+observed.CaptureLabel)+" 在用，暂缓试听和检查。"; break;
+            case "capture": message="正在录音，录音结束后再试听或检查。"; break;
+            case "call": message="通话中，暂缓试听和检查。"; break;
+            case "camera": message="摄像头正在使用，暂缓试听和检查。"; break;
+            case "shared_playback": message="通话输出正被使用，试听和检查已暂停。"; break;
+            case "usage_unknown": message="正在确认设备是否空闲，暂缓试听和检查。"; break;
+            default:
+                warning=false;
+                message=tuneTab==2 ? "试听前请核对耳机型号和音量。按 Esc 停止。" :
+                    tuneTab==1 ? "按 Esc 可随时结束检查。" : "参考音持续 2 秒，按 Esc 可提前停止。";
+                break;
+        }
+        tuneFeedback.Role=warning ? Tone.Warn : Tone.Muted;
         tuneFeedback.Text=message;
         Describe(tuneFeedback,message);
     }
     void TuneMessage(string message,bool error=false)
     {
-        tuneHint=String.IsNullOrEmpty(message);
+        tuneHintAt=String.IsNullOrEmpty(message) ? 0 : clock.ElapsedMilliseconds+4400;
         Describe(tuneFeedback,message);
         tuneFeedback.Text=message; tuneFeedback.Role=error ? Tone.Warn : Tone.Good;
     }
     static void AddBox(Control parent,ComboBox box,string name)
     {
         box.DropDownStyle=ComboBoxStyle.DropDownList; box.AccessibleName=name;
-        box.Font=Theme.Face(10f); parent.Controls.Add(box);
+        box.Font=Theme.Face(parent,10f); parent.Controls.Add(box);
     }
     void BuildTuning(Panel page)
     {
         tunePage=page; page.AutoScroll=true;
-        tuningTitle=Cap(page,"声音调优",14f,true,Tone.Ink);
+        page.BackColor=Theme.Surface;
         for(int i=0;i<3;i++) {
             int tab=i; tuningNav[i]=TuneButton(page,tuningTabs[i],()=>SelectTuneTab(tab));
-            tuneCards[i]=new Card(); page.Controls.Add(tuneCards[i]);
+            tuningNav[i].Kind=ButtonLook.Link;
+            tuneCards[i]=new Surface { BackColor=Theme.Surface,Rule=i==2 }; page.Controls.Add(tuneCards[i]);
         }
-        portLabel=Cap(page,"播放设备",10f,true,Tone.Ink);
+        BuildTuneLevel(page);
+        portLabel=Cap(page,"播放设备",9.5f,false,Tone.Muted);
         AddBox(page,outputBox,"调优播放端口"); AddBox(page,inputBox,"诊断录音端口");
         outputBox.Visible=inputBox.Visible=false; // The boxes keep the selection; portButton is what the user sees.
-        portButton=TuneButton(page,"选择端口",ChoosePort);
+        portButton=TuneButton(page,"选择端口",ChoosePort); portButton.Kind=ButtonLook.Menu;
         tuneFeedback=Cap(page,"",9f,false,Tone.Muted); tuneFeedback.Wrap=true;
         var landing=tuneCards[0];
-        enableLanding=Switch(landing,"切换时匹配舒适音量并为耳机淡入",tuneEnabled,on=>{
+        comfortHeading=Cap(landing,"播放音量",12.5f,true,Tone.Ink);
+        enableLanding=Switch(landing,"切换输出时匹配音量，耳机从低音量淡入",tuneEnabled,on=>{
             try {
                 LocalSettings.Put("EnableTuning",on ? "1" : "0"); tuneEnabled=on;
                 if (!on) { StopLanding(); learnPort=null; }
-                TuneMessage(on ? "已启用，下次由 DeskAudio 切换输出时生效" : "已关闭自动调音，可单独还原上次修改");
+                TuneMessage(on ? "已启用，下次用桌面音频切换输出时生效" : "已关闭自动调音，可单独还原上次修改");
             } catch (Exception e) { enableLanding.Set(tuneEnabled); TuneMessage(e.Message,true); }
         });
         comfortState=Cap(landing,"",10f,false,Tone.Ink); comfortState.Wrap=true;
         comfortState.TextChanged+=delegate { LayoutTuning(page); };
         referenceButton=TuneButton(landing,"播放参考音",()=>StartTuningJob(false,false));
+        referenceButton.Symbol=Mark.Speaker;
         learnButton=TuneButton(landing,"记住当前音量",delegate {
             var p=TuneOut;
-            if (ramp!=null || audio.Muted(p.Port.Id) || audio.Level(p.Port.Id)==0) throw new InvalidOperationException("请在淡入结束后选择非静音的舒适音量");
+            if (ramp!=null || audio.Muted(p.Port.Id) || audio.Level(p.Port.Id)==0) throw new InvalidOperationException("请在淡入结束后选择非静音的合适的音量");
             RememberLevel(p.Group.Key,p.Port.Id,audio.Level(p.Port.Id)); learnPort=null; TuneMessage("已记录该设备的舒适音量");
         });
-        forgetButton=TuneButton(landing,"清除舒适记录",delegate {
-            levels.Forget(TuneOut.Group.Key); learnPort=null; TuneMessage("已清除该设备的舒适记录");
+        forgetButton=TuneButton(landing,"清除音量记录",delegate {
+            levels.Forget(TuneOut.Group.Key); learnPort=null; TuneMessage("已清除该设备的音量记录");
         });
         phoneCap=new FlatSlider { Minimum=1,Maximum=60,AccessibleName="耳机音量上限" };
         landing.Controls.Add(phoneCap); capLabel=Cap(landing,"",9f,false,Tone.Muted);
@@ -131,17 +148,21 @@ internal sealed partial class AudioPanel
             UpdateComfort(TuneOut);
         } };
         restoreOutput=TuneButton(landing,"还原上次音量",()=>RestoreTuned(TuneOut));
+        learnButton.Kind=ButtonLook.Solid; forgetButton.Kind=ButtonLook.Ghost; restoreOutput.Kind=ButtonLook.Ghost;
 
         var mic=tuneCards[1];
+        micHeading=Cap(mic,"录音检查",12.5f,true,Tone.Ink);
         doctorText=Cap(mic,"",10f,false,Tone.Ink); doctorText.Wrap=true; doctorText.TopAligned=true;
-        diagnoseButton=TuneButton(mic,"开始话筒检查",()=>StartTuningJob(true,false));
+        doctorText.TextChanged+=delegate { LayoutTuning(page); };
+        diagnoseButton=TuneButton(mic,"开始检查",()=>StartTuningJob(true,false));
+        diagnoseButton.Kind=ButtonLook.Solid; diagnoseButton.Symbol=Mark.Mic;
         repairButton=TuneButton(mic,"调整输入音量",ApplyMicFix);
         restoreInput=TuneButton(mic,"还原输入音量",()=>RestoreTuned(TuneIn));
 
         var eq=tuneCards[2];
         modelStatus=Cap(eq,"",9f,false,Tone.Muted); modelStatus.Wrap=true;
         AddBox(eq,modelBox,"测量预设型号"); modelBox.Visible=false; // Keeps the selection; ModelPicker is what the user sees.
-        pickModel=TuneButton(eq,"选择实物型号…",ChooseModel);
+        pickModel=TuneButton(eq,"选择耳机型号",ChooseModel); pickModel.Kind=ButtonLook.Menu;
         modelBox.Items.Add("选择实物型号…");
         modelBox.SelectedIndexChanged+=delegate {
             if (filling) return;
@@ -153,9 +174,9 @@ internal sealed partial class AudioPanel
             RefreshTuneActions();
         };
         filterList=new EqTable();
-        eq.Controls.Add(filterList);
-        listenA=TuneButton(eq,"试听 A · 原声",()=>StartTuningJob(false,false));
-        listenB=TuneButton(eq,"试听 B · EQ",()=>StartTuningJob(false,true));
+        eq.Controls.Add(filterList); eq.Controls.Add(eqPlot);
+        listenA=TuneButton(eq,"试听原声",()=>StartTuningJob(false,false));
+        listenB=TuneButton(eq,"试听均衡效果",()=>StartTuningJob(false,true));
         exportEq=TuneButton(eq,"导出参数…",ExportPreset);
         strength=new FlatSlider { AccessibleName="EQ 强度" }; eq.Controls.Add(strength);
         strengthLabel=Cap(eq,"",9f,true,Tone.Ink);
@@ -181,55 +202,73 @@ internal sealed partial class AudioPanel
     {
         if (tuneTab!=tab) { SaveSliders(); CancelTuningJob(); tunePage.AutoScrollPosition=Point.Empty; }
         if (tab==2) ReadApoStatus();
-        tuneTab=tab; if (tunePage!=null) LayoutTuning(tunePage);
+        tuneTab=tab; tuneDeck.Visible=tab!=2; if (tunePage!=null) LayoutTuning(tunePage);
         for(int i=0;i<3;i++) { tuneCards[i].Visible=i==tab; tuningNav[i].On=i==tab; }
         portLabel.Text=tab==1 ? "录音设备" : "播放设备";
-        TuneMessage(""); RefreshTuneActions();
+        TuneMessage(""); RefreshTuneActions(); ReadTuneLevel();
     }
     void LayoutTuning(Panel page)
     {
-        // Keep controls above the fold. Only the filter rows scroll on compact displays.
-        int x=P(28), w=Math.Max(P(360),page.ClientSize.Width-2*x), m=P(18);
-        var scroll=page.AutoScrollPosition;
-        x+=scroll.X; int y=scroll.Y;
-        tuningTitle.SetBounds(x,y+P(16),P(135),P(36));
-        for(int i=0;i<3;i++) tuningNav[i].SetBounds(x+P(138)+i*P(140),y+P(16),P(132),P(36));
-        stopAudio.SetBounds(x+w-P(86),y+P(16),P(86),P(36));
-        portLabel.SetBounds(x,y+P(64),P(84),P(32));
-        foreach(var box in new[]{outputBox,inputBox}) box.SetBounds(x+P(88),y+P(64),w-P(88),P(32));
-        portButton.SetBounds(x+P(88),y+P(64),w-P(88),P(32));
-        int tableH=Math.Max(P(64),Math.Min(filterList.Wanted(10),page.ClientSize.Height-P(416)));
-        int eqH=P(252)+tableH;
-        int iw=w-2*m;
-        int cardTop=y+P(108), rowGap=P(16);
-        enableLanding.SetBounds(m,P(16),iw,P(36));
-        int comfortHeight=Theme.MeasureWrapped(comfortState.Text,Theme.Face(comfortState.Pt),iw)+P(2);
+        bool compact=page.ClientSize.Height<P(510);
+        int w=Math.Max(P(480),page.ClientSize.Width),m=P(26),iw=w-2*m;
+        int y=page.AutoScrollPosition.Y;
+        int tx=m,tabsY=y+P(compact ? 10 : 16),bw=P(w<P(900) ? 102 : 116);
+        for(int i=0;i<3;i++) {
+            tuningNav[i].SetBounds(tx,tabsY,bw,P(34)); tx+=bw+P(5);
+        }
+        int sx=Math.Max(tx+P(15),w/2-P(10));
+        portLabel.SetBounds(sx,tabsY,P(84),P(34));
+        foreach(var box in new[]{outputBox,inputBox}) box.SetBounds(sx+P(88),tabsY,w-sx-m-P(88),P(34));
+        portButton.SetBounds(sx+P(88),tabsY,w-sx-m-P(88),P(34));
+
+        int top=y+P(compact ? 55 : 66);
+        LayoutTuneLevel(top,w,compact);
+        int rowGap=P(compact ? 10 : 17);
+        int cardTop=tuneDeck.Bottom;
+        comfortHeading.SetBounds(m,P(compact ? 10 : 20),iw,P(34));
+        enableLanding.SetBounds(m,comfortHeading.Bottom+P(5),iw,P(36));
+        int comfortHeight=Theme.MeasureWrapped(comfortState.Text,Theme.Face(this,comfortState.Pt),iw)+P(4);
         comfortState.SetBounds(m,enableLanding.Bottom+rowGap,iw,comfortHeight);
-        capLabel.SetBounds(m,comfortState.Bottom+rowGap,P(120),P(32));
+        capLabel.SetBounds(m,comfortState.Bottom+rowGap,P(112),P(34));
         phoneCap.SetBounds(capLabel.Right+P(6),capLabel.Top,iw-capLabel.Width-P(6),capLabel.Height);
         var actions=new[]{referenceButton,learnButton,forgetButton,restoreOutput};
-        int bw=Math.Min(P(140),(iw-3*P(8))/4);
-        for (int i=0;i<actions.Length;i++) actions[i].SetBounds(m+i*(bw+P(8)),phoneCap.Bottom+rowGap,bw,P(36));
-        tuneCards[0].SetBounds(x,cardTop,w,restoreOutput.Bottom+m);
-        tuneCards[1].SetBounds(x,cardTop,w,P(274));
-        tuneCards[2].SetBounds(x,cardTop,w,eqH);
-        doctorText.SetBounds(m,P(18),iw,P(180));
-        diagnoseButton.SetBounds(m,P(207),P(140),P(36)); repairButton.SetBounds(m+P(150),P(207),P(164),P(36));
-        restoreInput.SetBounds(m+P(324),P(207),P(136),P(36));
-        modelStatus.SetBounds(m,P(6),iw,P(38));
+        int aw=Math.Min(P(145),(iw-3*P(9))/4);
+        int ay=(headphonesShown ? phoneCap.Bottom : comfortState.Bottom)+rowGap;
+        for (int i=0;i<actions.Length;i++) actions[i].SetBounds(m+i*(aw+P(9)),ay,aw,P(36));
+        tuneCards[0].SetBounds(0,cardTop,w,restoreOutput.Bottom+rowGap);
+
+        micHeading.SetBounds(m,P(compact ? 10 : 20),iw,P(34));
+        int textHeight=Theme.MeasureWrapped(doctorText.Text,Theme.Face(this,doctorText.Pt),iw)+P(5);
+        doctorText.SetBounds(m,micHeading.Bottom+P(12),iw,textHeight);
+        int micY=doctorText.Bottom+rowGap;
+        diagnoseButton.SetBounds(m,micY,P(140),P(36));
+        repairButton.SetBounds(m+P(150),micY,P(164),P(36));
+        restoreInput.SetBounds(m+P(324),micY,P(136),P(36));
+        tuneCards[1].SetBounds(0,cardTop,w,restoreInput.Bottom+rowGap);
+
         int modelW=iw*53/100;
-        pickModel.SetBounds(m,P(50),modelW,P(34));
-        strengthLabel.SetBounds(m+modelW+P(14),P(50),P(84),P(34));
-        strength.SetBounds(strengthLabel.Right,P(50),iw-modelW-P(98),P(34));
-        filterList.SetBounds(m,P(96),iw,tableH);
-        int by=filterList.Bottom+P(10);
-        int buttonWidth=(iw-P(16))/3;
+        pickModel.SetBounds(m,P(14),modelW,P(35));
+        strengthLabel.SetBounds(m+modelW+P(22),P(14),P(78),P(35));
+        strength.SetBounds(strengthLabel.Right,P(14),iw-modelW-P(100),P(35));
+        modelStatus.SetBounds(m,pickModel.Bottom+P(3),iw,P(33));
+        bool hasApo=apo!=null || apoError!=null;
+        int tableH=Math.Max(P(64),Math.Min(filterList.Wanted(10),page.ClientSize.Height-P(compact ? 323 : 355)+(hasApo ? 0 : P(42))));
+        int plotW=Math.Max(P(234),iw*44/100);
+        int tY=modelStatus.Bottom+P(4);
+        if(eqPlan==null) tableH=Math.Min(tableH,P(100));
+        eqPlot.SetBounds(m,tY,eqPlan==null ? iw : plotW,tableH);
+        filterList.SetBounds(m+plotW+P(18),tY,iw-plotW-P(18),tableH);
+        int by=filterList.Bottom+P(compact ? 6 : 13);
+        int buttonWidth=Math.Min(P(196),(iw-P(16))/3);
         PillButton[] eqButtons={listenA,listenB,exportEq,applyEq,restoreEq,measureEq};
         for(int i=0;i<eqButtons.Length;i++)
             eqButtons[i].SetBounds(m+(i%3)*(buttonWidth+P(8)),by+(i/3)*P(42),buttonWidth,P(34));
-        apoStatus.SetBounds(m,by+P(84),iw,P(48));
-        int below=tuneCards[tuneTab].Bottom+P(5);
-        tuneFeedback.SetBounds(x,below,w,tuneTab==2 ? P(44) : P(68));
+        applyEq.Visible=restoreEq.Visible=measureEq.Visible=hasApo;
+        apoStatus.SetBounds(m,by+P(hasApo ? 81 : 39),iw,P(42));
+        tuneCards[2].SetBounds(0,top,w,apoStatus.Bottom+P(3));
+        int below=tuneCards[tuneTab].Bottom+P(3);
+        tuneFeedback.SetBounds(m,below,iw-P(97),P(compact ? 39 : 46));
+        stopAudio.SetBounds(w-m-P(87),below+P(2),P(87),P(34));
     }
     void RefreshTuningPage()
     {
@@ -283,12 +322,20 @@ internal sealed partial class AudioPanel
         var samples=output==null ? new ComfortSample[0] : levels.Samples(output.Group.Key);
         var local=LevelPlanner.Filter(samples,night,now);
         int limit=LevelPlanner.HeadphoneLimit(local,now,phoneCap.Value);
-        string intro=(night ? "夜间" : "日间")+"有效样本 "+local.Length+" 条  ·  累计 "+samples.Length+" 条";
-        if (local.Length>0) intro+="  ·  本时段中位值 "+Landing.Percentile(local.Select(s=>s.Level).ToArray(),.5)+"%";
-        if (output!=null && Headphones(output.Group,output.Port.Id))
-            intro+="  ·  淡入上限 "+limit+"%";
-        comfortState.Text=intro+"\n用参考音找到舒适响度，再记住当前音量。启用后也会记录稳定的手动调整。\n同一时段不足 3 条有效记录时，耳机淡入上限不超过 35%。达到 3 条后参考历史音量和下方上限。";
-        capLabel.Text="耳机上限 "+phoneCap.Value+"%";
+        bool phones=output!=null && Headphones(output.Group,output.Port.Id);
+        bool relayout=headphonesShown!=phones;
+        headphonesShown=phones;
+        capLabel.Visible=phoneCap.Visible=phones;
+        comfortHeading.Text=output==null ? "没有可调节的播放设备" :
+            (night ? "夜间音量" : "日间音量")+(local.Length==0 ? "" : "    "+Landing.Percentile(local.Select(s=>s.Level).ToArray(),.5)+"% 中位值");
+        string intro=local.Length==0 ? "调到合适的音量，点“记住当前音量”。" :
+            "这个时段有 "+local.Length+" 次记录，全天共 "+samples.Length+" 次。";
+        if (tuneEnabled) intro+="手动调整后保持一段时间，也会自动记住。";
+        if (phones) intro+="\n目前淡入最高到 "+limit+"%。"+(local.Length<3 ?
+            "本时段少于 3 次记录，上限不超过 35%。" : "按以往音量和设定上限取较低值。");
+        comfortState.Text=output==null ? "接入耳机或扬声器后再调节。" : intro;
+        capLabel.Text="设定上限 "+phoneCap.Value+"%";
+        if (relayout) LayoutTuning(tunePage);
         forgetButton.Enabled=tuningJob==null && samples.Length>0;
     }
     void RefreshTuneActions()
@@ -297,51 +344,61 @@ internal sealed partial class AudioPanel
         bool idle=tuningJob==null;
         var output=TuneOut; var input=TuneIn;
         stopAudio.Visible=!idle;
-        referenceButton.Enabled=learnButton.Enabled=idle && output!=null;
-        UpdateTuneHint();
-        restoreOutput.Enabled=idle && output!=null && levels.Saved(output.Port.Id)!=null;
-        diagnoseButton.Enabled=idle && input!=null;
-        doctorText.Text=diagnosis==null ? "先保持安静，出现说话提示后，以平常音量说话 3.5 秒。\n\n检查电平、削波、底噪、50/60 Hz 嗡声和回声风险。采样仅在内存中分析。"
+        var guard=observed==null ? null : SwitchGuard.Evaluate(observed);
+        bool clear=idle && guard!=null && guard.Reason==null;
+        bool canPlay=clear && TunePresent(output);
+        learnButton.Enabled=idle && TunePresent(output);
+        referenceButton.Enabled=canPlay;
+        UpdateTuneHint(guard);
+        restoreOutput.Enabled=canPlay && levels.Saved(output.Port.Id)!=null;
+        diagnoseButton.Enabled=clear && TunePresent(input);
+        micHeading.Text=diagnosis==null ? "检查麦克风" : "本次检查";
+        doctorText.Text=diagnosis==null ? "先保持安静，看到提示后，像平常一样说话 3.5 秒。\n会检查音量、削波、底噪、电源嗡声和回声。声音只在内存中分析。"
             : diagnosis.Describe();
         Describe(doctorText,doctorText.Text);
-        repairButton.Enabled=idle && input!=null && diagnosis!=null && diagnosedPort==input.Port.Id && diagnosis.GainDb!=0;
+        repairButton.Enabled=clear && TunePresent(input) && diagnosis!=null && diagnosedPort==input.Port.Id && diagnosis.GainDb!=0;
         repairButton.Text=repairButton.Enabled ? "输入音量 "+diagnosis.GainDb.ToString("+0.#;-0.#")+" dB" : "调整输入音量";
-        restoreInput.Enabled=idle && input!=null && levels.Saved(input.Port.Id)!=null;
+        restoreInput.Enabled=clear && TunePresent(input) && levels.Saved(input.Port.Id)!=null;
         phoneCap.Enabled=output!=null && idle;
         phoneCap.Set(output==null ? 60 : SliderValue("HeadphoneCeiling/"+output.Group.Key,60,1,60));
         UpdateComfort(output);
         int rate=output==null || output.Port.MixRate<=0 ? EqPreset.Rate : output.Port.MixRate;
+        bool hadPlan=eqPlan!=null;
         bool supported=Preset!=null && EqPlanner.Supported(Preset,rate);
         if (!supported) eqPlan=null;
         else if (Preset!=plannedPreset || eqPlan==null || eqPlan.Strength!=strength.Value || eqPlan.Rate!=rate)
             eqPlan=EqPlanner.Plan(Preset,strength.Value,rate);
         plannedPreset=Preset;
         strength.Enabled=idle && supported; strengthLabel.Text="强度 "+strength.Value+"%";
-        listenA.Enabled=listenB.Enabled=idle && eqPlan!=null && output!=null && apoApplied==null && apoError==null;
+        listenA.Enabled=listenB.Enabled=canPlay && eqPlan!=null && apoApplied==null && apoError==null;
         exportEq.Enabled=eqPlan!=null;
-        applyEq.Enabled=idle && eqPlan!=null && apo!=null && apoError==null && output!=null && output.Port.MixRate>0;
-        restoreEq.Enabled=idle && apo!=null && apoError==null && apoManaged;
+        applyEq.Enabled=canPlay && eqPlan!=null && apo!=null && apoError==null && output.Port.MixRate>0;
+        restoreEq.Enabled=canPlay && apo!=null && apoError==null && apoManaged;
         bool matches=eqPlan!=null && apoApplied==eqPlan.Filter.Model+" · "+eqPlan.Strength+"%";
-        measureEq.Enabled=idle && output!=null && apo!=null && apoError==null && supported &&
+        measureEq.Enabled=canPlay && apo!=null && apoError==null && supported &&
             (apoApplied==null || (matches && dryBands!=null && dryEndpoint==output.Port.Id));
         measureEq.Text=apoApplied==null ? "测量应用前" : "测量应用后";
-        apoStatus.Text=apoError ?? (apo==null ? "未找到 Equalizer APO，可试听或导出。" :
+        apoStatus.Text=apoError ?? (apo==null ? "应用到系统需安装 Equalizer APO。当前可导出参数。" :
             (apoApplied==null ? "尚未应用。" : "已写入配置 · "+apoApplied+"。")+" 更换耳机请确认型号。端口需在 APO 中注册，独占播放会绕过系统效果。");
         var shownPort=tuneTab==1 ? input : output;
         portButton.Enabled=idle && shownPort!=null;
-        portButton.Text=shownPort==null ? (tuneTab==1 ? "没有检测到录音设备" : "没有检测到播放设备") : shownPort+" · 更换…";
+        portButton.Text=shownPort==null ? (tuneTab==1 ? "没有检测到录音设备" : "没有检测到播放设备") : shownPort.ToString();
         portButton.AccessibleName=(tuneTab==1 ? "录音端口" : "播放端口")+(shownPort==null ? "，无可用端口" : "，当前 "+shownPort+"，点击更换");
         Describe(portButton,portButton.Text);
         Describe(apoStatus,apoStatus.Text);
         pickModel.Enabled=idle && presets!=null;
-        pickModel.Text=presets==null ? "载入预设…" : Preset==null ? "选择实物型号…" : Preset.Model+" · 更换…";
+        pickModel.Text=presets==null ? "载入预设…" : Preset==null ? "选择耳机型号" : Preset.Model;
         pickModel.AccessibleName=Preset==null ? "选择实物型号" : "已选型号 "+Preset.Model+"，点击更换";
+        BindTuneLevel();
+        eqPlot.Bind(eqPlan); filterList.Visible=eqPlan!=null;
         filterList.Bind(eqPlan==null ? null : eqPlan.Filter);
-        modelStatus.Text=Preset==null ? (suggested.Length==0 ? "请选择实物型号。" : "请确认型号 · "+suggested[0].Preset.Model+" · "+suggested[0].Reason) :
-            eqPlan==null ? "当前端口采样率不足以应用该预设" : eqMatchReason+" · "+rate+" Hz · 预设频响余量 "+eqPlan.HeadroomDb.ToString("F1")+" dB";
+        if (hadPlan!=(eqPlan!=null) || (tuneTab==2 && tuneCards[2].Visible && applyEq.Visible!=(apo!=null || apoError!=null))) LayoutTuning(tunePage);
+        modelStatus.Text=Preset==null ? (suggested.Length==0 ? "型号印在耳罩或包装上，接收器的名称可能与耳机不同。" : "请确认型号 · "+suggested[0].Preset.Model+" · "+suggested[0].Reason) :
+            eqPlan==null ? "当前端口采样率不足以应用该预设" : rate+" Hz    余量 "+eqPlan.HeadroomDb.ToString("F1")+" dB    "+eqMatchReason;
     }
     async void MeasureEq()
     {
+        if (switching) { TuneMessage("设备切换中，请稍后重试。",true); return; }
         if (tuningJob!=null || ramp!=null || TuneOut==null) return;
         var output=TuneOut; var plan=eqPlan; string id=output.Port.Id;
         var job=new CancellationTokenSource(); tuningJob=job; pendingRoute=null;
@@ -397,6 +454,7 @@ internal sealed partial class AudioPanel
     }
     void RequireTuningIdle()
     {
+        if (switching) throw new InvalidOperationException("请等设备切换完成。");
         string reason=audio.TuningGuard();
         if (reason!=null) throw new InvalidOperationException(reason);
     }
@@ -415,7 +473,9 @@ internal sealed partial class AudioPanel
     void CancelTuningJob() { if (tuningJob!=null) tuningJob.Cancel(); }
     async void StartTuningJob(bool mic,bool filtered)
     {
+        if (switching) { TuneMessage("设备切换中，请稍后重试。",true); return; }
         if (tuningJob!=null) return;
+        if (tuneWriter.Busy || tuneLevel.Dragging) { TuneMessage("请等音量调整完成后再试。",true); return; }
         var job=new CancellationTokenSource(); tuningJob=job; pendingRoute=null;
         try {
             var port=mic ? TuneIn : TuneOut;
@@ -458,7 +518,7 @@ internal sealed partial class AudioPanel
     {
         var candidates=suggested.Select(c=>c.Preset).Distinct().ToArray();
         var ordered=candidates.Concat(presets.Except(candidates)).ToArray();
-        using (var picker=new ModelPicker(ordered,Preset)) {
+        using (var picker=new ModelPicker(ordered,Preset,this)) {
             if (picker.ShowDialog(this)!=DialogResult.OK) return;
             CancelTuningJob();
             // The hidden box still owns the selection, so saving and matching run through its handler.

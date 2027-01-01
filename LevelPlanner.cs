@@ -85,13 +85,16 @@ internal static class LevelPlanner
         return Math.Min(requested,active.Length<MinimumSamples ? 35 : (int)Quantile(active,s=>s.Level,.85,now));
     }
     internal static LevelPlan Plan(int source,int current,GainPoint[] sourceCurve,GainPoint[] targetCurve,
-        ComfortSample[] sourceHistory,ComfortSample[] targetHistory,bool phones,bool night,DateTime now,int userCeiling=60)
+        ComfortSample[] sourceHistory,ComfortSample[] targetHistory,bool phones,bool night,DateTime now,int userCeiling=60,
+        LevelPlan interrupted=null)
     {
         var from=Filter(sourceHistory,night,now); var to=Filter(targetHistory,night,now);
         var a=Observed(sourceCurve,sourceHistory); var b=Observed(targetCurve,targetHistory);
         bool cold=from.Length<MinimumSamples || to.Length<MinimumSamples;
         int cap=phones ? HeadphoneLimit(to,now,userCeiling) : 100;
-        int target=current;
+        // A partially completed fade is not a new user-selected ceiling.
+        // Never resume above its earlier goal or raise the pre-switch level.
+        int target=interrupted==null ? current : interrupted.Target;
         string reason="样本不足，保留或降低当前音量";
         if (!cold && a!=null && b!=null) {
             double db=Quantile(to,s=>DbAt(b,s.Level),.5,now)+DbAt(a,source)-Quantile(from,s=>DbAt(a,s.Level),.5,now);
@@ -101,8 +104,9 @@ internal static class LevelPlanner
             target=(int)(Quantile(to,s=>s.Level,.5,now)+source-Quantile(from,s=>s.Level,.5,now));
             reason="驱动增益曲线不足或不单调，使用音量刻度";
         }
+        if (interrupted!=null) target=Math.Min(target,interrupted.Target);
         target=source==0 || current==0 ? 0 : Math.Max(0,Math.Min(cap,target));
-        int start=phones ? Math.Min(current,Math.Min(12,target/3)) : Math.Min(current,target);
+        int start=phones && target>0 ? Math.Min(current,Math.Max(1,Math.Min(12,target/3))) : Math.Min(current,target);
         var plan=new LevelPlan { Start=start,Target=target,Ceiling=cap,Reason=reason,Steps=new int[6] };
         // After the six-step fade, headphones keep checking peaks for twelve more ticks.
         plan.MonitorTicks=plan.Steps.Length+(phones ? 12 : 0);

@@ -6,9 +6,9 @@ using System.Windows.Forms;
 // Settings page, the update page host, and the small control helpers shared by the pages.
 internal sealed partial class AudioPanel
 {
-    readonly Card[] block = new Card[3];
+    readonly Surface[] block = new Surface[3];
     readonly Caption[] heading = new Caption[3];
-    Caption settingsTitle, keyOutLabel, keyMicLabel, keyUndoLabel, identifyBody;
+    Caption keyOutLabel, keyMicLabel, keyUndoLabel, identifyBody,modeLabel,biasLabel,guardHint,groupHelp,quietHelp;
     Chip keyOut, keyMic, keyUndo;
     ToggleSwitch autoRoute, startup,virtualSwitch;
     PillButton soundApps, soundPanel, restore, decisionsButton;
@@ -43,15 +43,16 @@ internal sealed partial class AudioPanel
     }
     FlatSlider sensitivitySlider;
     PillButton autonomyButton, offerButton;
-    readonly string[] autonomyLabels = { "自动（推荐）","只提醒，不切换","点一下再切换","自动切换，可撤销","静默切换，不提示" };
+    readonly string[] autonomyLabels = { "按使用习惯决定","仅提醒","先询问","直接切换并提示","静默切换" };
 
     void RefreshSmartSettings()
     {
         autonomyButton.Enabled=sensitivitySlider.Enabled=virtualSwitch.Enabled=preferNew;
         autonomyButton.Text = autonomyLabels[autonomy + 1];
-        sensitivityLabel.Text = "保守 → 积极   " + sensitivity + "%";
+        sensitivityLabel.Text = sensitivity.ToString();
         offerButton.Enabled = pendingRoute != null && clock.ElapsedMilliseconds < offerUntil;
-        offerButton.Text = offerButton.Enabled ? "执行建议 · " + pendingRoute.Evidence.Winner().Name : "暂无待执行建议";
+        offerButton.Visible=offerButton.Enabled;
+        offerButton.Text = offerButton.Enabled ? "切到 "+pendingRoute.Evidence.Winner().Name : "";
         Describe(offerButton,offerButton.Text);
         UpdateSummary();
     }
@@ -78,117 +79,137 @@ internal sealed partial class AudioPanel
         return s;
     }
 
-    void BuildSettings(Control page)
+    void BuildSettings(Surface page)
     {
-        ((Panel)page).AutoScroll = true;
-        settingsTitle = Cap(page, "切换与设置", 14f, true, Tone.Ink);
-        string[] titles = { "快捷键", "智能切换", "设备识别" };
-        for (int i = 0; i < block.Length; i++)
-        {
-            block[i] = new Card();
+        page.AutoScroll=true; page.Divide=true;
+        string[] titles={ "快捷键","自动切换","Windows" };
+        for(int i=0;i<block.Length;i++) {
+            block[i]=new Surface { Rule=i==2,BackColor=Theme.Surface };
             page.Controls.Add(block[i]);
-            heading[i] = Cap(block[i], titles[i], 10.5f, true, Tone.Ink);
+            heading[i]=Cap(block[i],titles[i],12.5f,true,Tone.Ink);
         }
-        keyOutLabel = Cap(block[0], "切换默认输出", 9.5f, false, Tone.Ink);
-        keyMicLabel = Cap(block[0], "默认话筒静音 / 取消静音", 9.5f, false, Tone.Ink);
-        keyUndoLabel = Cap(block[0], "撤销最近自动切换", 9.5f, false, Tone.Ink);
-        keyUndo = new Chip { Dot = true };
-        block[0].Controls.Add(keyUndo);
-        keyOut = new Chip { Dot = true };
-        keyMic = new Chip { Dot = true };
-        block[0].Controls.Add(keyOut);
-        block[0].Controls.Add(keyMic);
-        autoRoute = Switch(block[1], "根据设备接入与场景变化推荐或切换", preferNew, on =>
-        {
-            try { LocalSettings.Put("PreferNewOutput", on ? "1" : "0"); preferNew = on; pendingRoute = null; RefreshSmartSettings(); }
-            catch (Exception e) { autoRoute.Set(preferNew); Fail(e.Message); }
+        keyOutLabel=Cap(block[0],"轮换常用输出",10f,false,Tone.Ink);
+        keyMicLabel=Cap(block[0],"麦克风静音或取消静音",10f,false,Tone.Ink);
+        keyUndoLabel=Cap(block[0],"撤销上次自动切换",10f,false,Tone.Ink);
+        keyOut=new Chip(); keyMic=new Chip(); keyUndo=new Chip();
+        block[0].Controls.AddRange(new Control[]{keyOut,keyMic,keyUndo});
+        groupHelp=Cap(block[0],"点设备名右侧的“…”设置用途。排除轮换后，仍可手动切换。",9.5f,false,Tone.Muted);
+        groupHelp.Wrap=true;
+        autoRoute=Switch(block[1],"按设备接入和使用场景选择输出",preferNew,on=>{
+            try { LocalSettings.Put("PreferNewOutput",on ? "1":"0"); preferNew=on; pendingRoute=null; RefreshSmartSettings(); }
+            catch(Exception e) { autoRoute.Set(preferNew); Fail(e.Message); }
         });
-        sceneStatus = Cap(block[1],"",9.5f,true,Tone.Good);
-        policyNote=Cap(block[1],"",9f,false,Tone.Muted);
-        autonomyButton = Pill(block[1],"",ButtonLook.Soft,"选择自治级别",delegate {
-            ThemedMenu.Choose(autonomyButton,autonomyLabels,autonomy + 1,n => Act(delegate {
-                LocalSettings.Put("RouteAutonomy",(n - 1).ToString()); autonomy = n - 1; pendingRoute = null; RefreshSmartSettings();
+        modeLabel=Cap(block[1],"切换方式",10f,false,Tone.Ink);
+        autonomyButton=Pill(block[1],"",ButtonLook.Menu,"选择自动切换方式",delegate {
+            ThemedMenu.Choose(autonomyButton,autonomyLabels,autonomy+1,n=>Act(delegate {
+                LocalSettings.Put("RouteAutonomy",(n-1).ToString()); autonomy=n-1; pendingRoute=null; RefreshSmartSettings();
             },false));
         });
-        sensitivityLabel = Cap(block[1],"",9f,false,Tone.Muted);
-        sensitivitySlider = new FlatSlider { AccessibleName = "切换积极度" };
+        biasLabel=Cap(block[1],"切换灵敏度",10f,false,Tone.Ink);
+        sensitivityLabel=Cap(block[1],"",11f,false,Tone.Ink); sensitivityLabel.Numeric=true;
+        sensitivityLabel.Align=ContentAlignment.MiddleRight;
+        sensitivitySlider=new FlatSlider { AccessibleName="切换灵敏度" };
         sensitivitySlider.Set(sensitivity);
-        sensitivitySlider.ValueChanged += delegate {
+        sensitivitySlider.ValueChanged+=delegate {
             sensitivity=sensitivitySlider.Value;
             StageSlider("RouteSensitivity",sensitivity);
             pendingRoute=null; RefreshSmartSettings();
         };
         sensitivitySlider.MouseUp+=delegate { SaveSliders(); };
         block[1].Controls.Add(sensitivitySlider);
-        offerButton = Pill(block[1],"",ButtonLook.Soft,"执行切换建议",AcceptOffer);
-        virtualSwitch=Switch(block[1],"虚拟输入仅有系统会话时，允许确认后切换输出",virtualOffers,on=>{
+        quietHelp=Cap(block[1],"值越低，越倾向保留当前输出。手动选好后，30 秒内不再自动切换。",9.5f,false,Tone.Muted);
+        quietHelp.Wrap=true;
+        virtualSwitch=Switch(block[1],"虚拟线路占用时也可询问我",virtualOffers,on=>{
             try {
                 LocalSettings.Put("VirtualOffers",on ? "1" : "0"); virtualOffers=on; pendingRoute=null;
                 RefreshSmartSettings();
             } catch(Exception error) { virtualSwitch.Set(virtualOffers); Fail(error.Message); }
         });
-        Describe(virtualSwitch,"仅限非默认虚拟输入和 Windows Audio 服务进程。保持原音量和输入，不自动切换。");
-        RefreshSmartSettings();
-        startup = Switch(block[1], "登录 Windows 后启用托盘和快捷键", LocalSettings.Startup, on => {
+        guardHint=Cap(block[1],"仅限 Windows 音频服务使用非默认虚拟输入时。确认后只切输出，保留麦克风和音量。",9.5f,false,Tone.Muted);
+        guardHint.Wrap=true;
+        sceneStatus=Cap(block[1],"",10f,true,Tone.Ink);
+        policyNote=Cap(block[1],"",9.5f,false,Tone.Muted);
+        offerButton=Pill(block[1],"",ButtonLook.Solid,"接受切换建议",AcceptOffer);
+        decisionsButton=Pill(block[1],"详情",ButtonLook.Link,"查看自动切换详情",ShowBasis);
+        decisionsButton.Symbol=Mark.Info;
+        startup=Switch(block[2],"登录后在托盘运行",LocalSettings.Startup,on=>{
             try { LocalSettings.Startup=on; }
-            catch (Exception e) { startup.Set(!on); Fail(e.Message); }
+            catch(Exception e) { startup.Set(!on); Fail(e.Message); }
         });
-        identifyBody = Cap(block[2],"在设备页选择用途，下一次接入时沿用。打开“显示其他接口”可查看板载、显示器和虚拟端口。\n切换前会检查通话、录音和相机占用。手动选定设备后，30 秒内保留你的选择。",9f,false,Tone.Muted);
-        identifyBody.Wrap = true; identifyBody.TopAligned = true;
-        soundApps = Pill(page, "应用音量和输出", ButtonLook.Soft, "应用音量和输出", () => Process.Start("ms-settings:apps-volume"));
-        soundPanel = Pill(page, "Windows 声音设置", ButtonLook.Soft, "Windows 声音设置", () => Process.Start("ms-settings:sound"));
-        decisionsButton = Pill(page, "判断依据", ButtonLook.Ghost, "查看当前判断依据", ShowBasis);
+        identifyBody=Cap(block[2],"应用仍从原来的设备出声时，到音量混合器检查它有没有单独指定输出。",9.5f,false,Tone.Muted);
+        identifyBody.Wrap=true;
+        soundApps=Pill(block[2],"音量混合器",ButtonLook.Soft,"打开 Windows 音量混合器",()=>Process.Start("ms-settings:apps-volume"));
+        soundApps.Symbol=Mark.Mixer;
+        soundPanel=Pill(block[2],"声音设置",ButtonLook.Ghost,"打开 Windows 声音设置",()=>Process.Start("ms-settings:sound"));
+        soundPanel.Symbol=Mark.Speaker;
         if (!String.IsNullOrEmpty(LocalSettings.Get("BeforeInput")))
-            restore = Pill(page, "恢复原默认话筒并退出…", ButtonLook.Ghost, "恢复设置", Restore);
+            restore=Pill(block[2],"恢复安装前的输入并退出…",ButtonLook.Link,"恢复安装前的输入并退出",Restore);
+        RefreshSmartSettings();
     }
 
     void UpdateShortcuts()
     {
-        keyOut.Text = "Ctrl + Alt + F8" + (hotOut ? "" : " · 被占用");
-        keyOut.Role = hotOut ? Tone.Good : Tone.Warn;
-        keyMic.Text = "Ctrl + Alt + F7" + (hotMic ? "" : " · 被占用");
-        keyMic.Role = hotMic ? Tone.Good : Tone.Warn;
-        keyUndo.Text = undoKey==Keys.None ? "未注册 · 可从时间线撤销" :
-            UndoShortcut + (undoKey==Keys.F6 ? " · F9 被占用" : "");
-        keyUndo.Role = undoKey==Keys.None ? Tone.Warn : Tone.Good;
-        hint=hotOut && hotMic && undoKey!=Keys.None ? "Ctrl + Alt     F8 切换输出    ·    F7 话筒静音    ·    "+undoKey+" 撤销" :
-            "部分全局快捷键未注册，请查看切换设置    ·    F5 刷新";
+        keyOut.Text="Ctrl + Alt + F8"+(hotOut ? "" : "  被占用");
+        keyOut.Role=hotOut ? Tone.Ink : Tone.Warn;
+        keyMic.Text="Ctrl + Alt + F7"+(hotMic ? "" : "  被占用");
+        keyMic.Role=hotMic ? Tone.Ink : Tone.Warn;
+        keyUndo.Text=undoKey==Keys.None ? "从切换记录撤销" : UndoShortcut;
+        keyUndo.Role=undoKey==Keys.None ? Tone.Warn : Tone.Ink;
+        Describe(keyUndo,undoKey==Keys.F6 ? "Ctrl + Alt + F9 已被占用，改用 Ctrl + Alt + F6。" : null);
+        hint=hotOut && hotMic && undoKey!=Keys.None ?
+            "Ctrl + Alt + F8  轮换常用输出      Ctrl + Alt + F7  麦克风静音      Ctrl + Alt + "+undoKey+" 撤销自动切换" :
+            "部分快捷键无法注册，请在设置中查看。";
     }
 
     void LayoutSettings(Control page)
     {
-        int pad = P(28), m = P(18), gap = P(12), cw = Math.Max(0, page.ClientSize.Width - 2 * pad), iw = Math.Max(0, cw - 2 * m);
-        settingsTitle.SetBounds(pad, P(20), cw, P(34));
-        int bodyH = Theme.MeasureWrapped(identifyBody.Text, Theme.Face(9f), iw) + P(2);
-        int[] heights = { P(144), P(258), P(42) + bodyH + P(18) };
-        int y = P(62);
-        foreach (int i in new[]{1,0,2})
-        {
-            block[i].SetBounds(pad, y, cw, heights[i]);
-            heading[i].SetBounds(m, P(10), iw, P(28));
-            y += heights[i] + gap;
+        bool small=page.Height<P(560);
+        int pad=P(small ? 22 : 28),mid=page.ClientSize.Width/2;
+        int w=mid-2*pad,top=P(small ? 10 : 21);
+        int ry=P(small ? 203 : 257),row=P(small ? 34 : 42);
+        var scroll=((Panel)page).AutoScrollPosition;
+        block[1].SetBounds(pad,top+scroll.Y,w,P(small ? 435 : 530));
+        block[0].SetBounds(mid+pad,top+scroll.Y,w,ry-top);
+        block[2].SetBounds(mid+pad,ry+scroll.Y,w,P(small ? 243 : 292));
+        for(int i=0;i<3;i++) heading[i].SetBounds(0,i==2 ? P(small ? 9 : 20) : 0,w,P(32));
+
+        var keys=new[]{keyOut,keyMic,keyUndo};
+        var names=new[]{keyOutLabel,keyMicLabel,keyUndoLabel};
+        int y=P(small ? 34 : 45);
+        for(int i=0;i<keys.Length;i++) {
+            keys[i].Fit();
+            keys[i].Location=new Point(w-keys[i].Width,y+(row-keys[i].Height)/2);
+            names[i].SetBounds(0,y,w-keys[i].Width-P(8),row);
+            y+=row;
         }
-        keyOut.Fit(); keyMic.Fit(); keyUndo.Fit();
-        keyUndoLabel.SetBounds(m, P(108), P(210), P(28));
-        keyUndo.Location = new Point(m + P(220), P(108) + (P(28) - keyUndo.Height) / 2);
-        keyOutLabel.SetBounds(m, P(44), P(210), P(28));
-        keyMicLabel.SetBounds(m, P(76), P(210), P(28));
-        keyOut.Location = new Point(m + P(220), P(44) + (P(28) - keyOut.Height) / 2);
-        keyMic.Location = new Point(m + P(220), P(76) + (P(28) - keyMic.Height) / 2);
-        autoRoute.SetBounds(m, P(44), iw, P(32));
-        sceneStatus.SetBounds(m + P(112), P(10), iw - P(112), P(28));
-        autonomyButton.SetBounds(m,P(82),P(170),P(32));
-        offerButton.SetBounds(m + P(182),P(82),iw - P(182),P(32));
-        sensitivityLabel.SetBounds(m,P(120),P(158),P(32));
-        sensitivitySlider.SetBounds(m + P(164),P(120),iw - P(164),P(32));
-        policyNote.SetBounds(m,P(154),iw,P(26));
-        virtualSwitch.SetBounds(m,P(180),iw,P(32));
-        startup.SetBounds(m,P(216),iw,P(32));
-        identifyBody.SetBounds(m, P(42), iw, bodyH);
-        soundApps.SetBounds(pad, y + P(4), P(156), P(34));
-        soundPanel.SetBounds(pad + P(166), y + P(4), P(166), P(34));
-        decisionsButton.SetBounds(pad + P(342), y + P(4), P(162), P(34));
-        if (restore != null) restore.SetBounds(pad+P(514),y+P(4),Math.Max(P(176),cw-P(514)),P(34));
+        groupHelp.SetBounds(0,y+P(small ? 2 : 10),w,P(47));
+        autoRoute.SetBounds(0,P(small ? 35 : 43),w,P(36));
+        y=P(small ? 81 : 99);
+        modeLabel.SetBounds(0,y,P(91),P(36));
+        autonomyButton.SetBounds(P(98),y,w-P(98),P(36));
+        y+=P(small ? 49 : 61);
+        biasLabel.SetBounds(0,y,P(91),P(35));
+        sensitivitySlider.SetBounds(P(88),y,w-P(127),P(35));
+        sensitivityLabel.SetBounds(w-P(38),y,P(38),P(35));
+        quietHelp.SetBounds(0,y+P(36),w,P(46));
+        y+=P(small ? 92 : 110);
+        virtualSwitch.SetBounds(0,y,w,P(34));
+        guardHint.SetBounds(0,y+P(36),w,P(51));
+        y+=P(small ? 98 : 122);
+        sceneStatus.SetBounds(0,y,w-P(81),P(30));
+        decisionsButton.SetBounds(w-P(78),y,P(78),P(30));
+        policyNote.SetBounds(0,y+P(29),w,P(27));
+        offerButton.SetBounds(0,y+P(60),w,P(34));
+
+        y=heading[2].Bottom+P(small ? 5 : 12);
+        startup.SetBounds(0,y,w,P(34));
+        y+=P(small ? 38 : 53);
+        identifyBody.SetBounds(0,y,w,P(49));
+        y+=P(small ? 54 : 61);
+        int half=(w-P(12))/2;
+        soundApps.SetBounds(0,y,half,P(35));
+        soundPanel.SetBounds(w-half,y,half,P(35));
+        if(restore!=null) restore.SetBounds(0,y+P(42),w,P(32));
     }
 
     void BuildUpdates(Control page)

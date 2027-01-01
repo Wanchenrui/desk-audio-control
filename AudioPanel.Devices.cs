@@ -1,275 +1,308 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 
-// Device page: the list on the left, the selected device with its playback and recording lanes on the right.
 internal sealed partial class AudioPanel
 {
-    DeviceList devices;
-    ToggleSwitch showAll;
-    Caption counts, status, heroName, heroDetail;
-    readonly ToolTip hints=new ToolTip { AutoPopDelay=16000,InitialDelay=450,ReshowDelay=100 };
-    Card heroCard,summary;
-    Caption summaryTitle,summaryReason;
-    PillButton summaryAction,detailsButton,historyButton;
+    readonly ToolTip hints=new ToolTip { AutoPopDelay=8500,InitialDelay=780,ReshowDelay=260,ShowAlways=false };
+    Caption status,summaryTitle,summaryReason,commTitle;
+    PillButton summaryAction,detailsButton,historyButton,refreshButton,mixerButton,findButton;
+    Surface summary,communication;
     SceneSignals observed;
     long updateSummaryAt;
     string lastDecision;
+    readonly DeviceList[] lists=new DeviceList[2];
+    readonly List<EndpointView>[] ports={new List<EndpointView>(),new List<EndpointView>()};
+    readonly Surface[] lane=new Surface[2];
+    readonly Caption[] activeName=new Caption[2],laneName=new Caption[2],laneValue=new Caption[2],unit=new Caption[2],
+        listTitle=new Caption[2],listCount=new Caption[2],callLabel=new Caption[2];
+    readonly PillButton[] calls=new PillButton[2],mute=new PillButton[2];
+    readonly FlatSlider[] volume=new FlatSlider[2];
+    readonly VolumeWriter[] writers=new VolumeWriter[2];
+    readonly LevelMeter[] meter=new LevelMeter[2];
+    readonly MeterSampler peakReader;
+    readonly AudioItem[] chosen=new AudioItem[2];
+    readonly bool[] mutedState=new bool[2];
+    bool refreshing;
+
     void Describe(Control item,string text)
     {
         item.AccessibleDescription=text;
-        if (hints.GetToolTip(item)!=text) hints.SetToolTip(item,text);
+        if (hints.GetToolTip(item)!=(text??"")) hints.SetToolTip(item,text);
     }
     string GuardSummary(SwitchGuard guard)
     {
-        if (guard.Code=="virtual_monitor") return virtualOffers && preferNew ? "虚拟输入有系统会话，切换输出需要确认" : "非默认虚拟输入有系统会话，保留当前输出";
-        if (guard.Code=="capture") return "检测到录音，暂停智能切换";
-        if (guard.Code=="shared_playback") return "播放用途不明，切换前需确认";
+        switch (guard.Code) {
+            case "virtual_monitor": return virtualOffers && preferNew ? "虚拟线路在用，切换前会询问。" : "虚拟线路在用，仍可手动切换。";
+            case "capture": return "正在录音，仍可手动切换。";
+            case "shared_playback": return "有应用在播放，切换前会询问。";
+            case "camera": return "摄像头正在使用，仍可手动切换。";
+            case "call": return "通话中，保留当前设备。";
+            case "away": return "离开期间保留当前设备。";
+            case "usage_unknown": return "暂时无法确认设备占用，仍可手动切换。";
+        }
         return guard.Reason;
     }
     void UpdateSummary()
     {
         if (summary==null || offerButton==null) return;
         var guard=observed==null ? null : SwitchGuard.Evaluate(observed);
-        bool offer=offerButton.Enabled && pendingRoute!=null;
+        bool offer=offerButton.Enabled && pendingRoute!=null && clock.ElapsedMilliseconds<offerUntil;
+        bool paused=guard!=null && (guard.Blocked || (guard.Code=="virtual_monitor" && !virtualOffers));
         string scene=scenes.Current ?? "识别中";
         int wait=(int)Math.Ceiling((quietUntil-clock.ElapsedMilliseconds)/1000.0);
-        string state=!preferNew ? "手动模式" : offer ? "等待确认" : guard==null ? "读取中" :
-            guard.Blocked || (guard.Code=="virtual_monitor" && !virtualOffers) ? "保护中" : wait>0 ? "保留选择" : guard.MaxLevel==1 ? "仅建议" : "智能切换";
-        string why=guard==null ? "正在读取默认端口和会话" : GuardSummary(guard);
-        summaryTitle.Text=scene+"  ·  "+state;
-        summaryTitle.Role=!preferNew ? Tone.Ink : state=="保护中" ? Tone.Warn : Tone.Accent;
-        summaryReason.Text=offer ? "建议使用 "+pendingRoute.Evidence.Winner().Name :
-            preferNew && wait>0 && guard!=null && !guard.Blocked ? "刚刚切换了设备，"+wait+" 秒内保留当前选择" :
-            why ?? (!preferNew ? "启用智能切换后可按场景推荐设备" : lastDecision ?? "设备接入或场景稳定后重新评估");
-        summaryAction.Text=offer ? "确认切换 "+Math.Max(1,(int)Math.Ceiling((offerUntil-clock.ElapsedMilliseconds)/1000.0))+"s" : "切换设置";
-        summaryAction.Kind=offer ? ButtonLook.Solid : ButtonLook.Soft;
-        summary.Selected=offer;
-        Describe(summaryReason,summaryReason.Text);
-        summaryAction.AccessibleName=summaryAction.Text+(offer ? " · "+pendingRoute.Evidence.Winner().Name : "");
-        sceneStatus.Text=scene+"  ·  "+state;
-        sceneStatus.Role=summaryTitle.Role;
+        string title=!preferNew ? "手动切换" : offer ? "建议切换输出" :
+            guard==null ? "自动切换" : wait>0 ? "保留当前设备" : paused ? "自动切换已暂停" :
+            autonomy==0 ? "仅提醒" : guard.MaxLevel==1 || autonomy==1 ? "切换前询问" : "自动切换";
+        string detail=!preferNew ? "设备接入时，由你选择是否切换。" :
+            offer ? pendingRoute.Evidence.Winner().Name :
+            guard==null ? "正在检查设备…" :
+            wait>0 ? "还剩 "+wait+" 秒恢复自动判断。" :
+            !paused && autonomy==0 ? "有合适的输出时仅提醒，不会自动切换。" :
+            !paused && autonomy==1 ? "有合适的输出时，等你确认再切换。" :
+            GuardSummary(guard) ?? "接入设备或场景变化时，重新选择输出。";
+        summaryTitle.Text=title;
+        summaryReason.Text=detail;
+        Describe(summaryTitle,detail);
+        bool layout=summaryAction.Visible!=offer && summary.Visible;
+        summaryAction.Visible=offer;
+        if (built && layout) LayoutDevices(pages[0]);
+        summaryAction.Text=offer ? "切到这台" : "";
+        detailsButton.Text=offer ? "查看原因" : "详情";
+        summaryAction.AccessibleName=offer ? "接受建议，切到 "+detail : "";
+        sceneStatus.Text=scene=="离开" ? title : title+"    "+scene;
+        sceneStatus.Role=Tone.Ink;
         if (policyNote!=null) {
-            policyNote.Text=why ?? (preferNew ? "根据设备状态、场景和保持满 30 秒的选择评分" : "已关闭智能切换，可手动选择默认设备");
-            policyNote.Role=guard!=null && guard.Blocked ? Tone.Warn : Tone.Muted;
-            Describe(policyNote,policyNote.Text);
+            policyNote.Text=detail;
+            policyNote.Role=Tone.Muted;
+            Describe(policyNote,detail);
         }
     }
     void ShowBasis()
     {
         var signals=observed;
-        if (signals==null) { Notify("正在识别音频设备"); return; }
+        if (signals==null) { Notify("正在读取音频设备…"); return; }
         var guard=SwitchGuard.Evaluate(signals);
-        string info=summaryTitle.Text+"\r\n"+(guard.Reason ?? "当前未检测到占用保护")+
-            (signals.CaptureLabel==null ? "" : "\r\n活动输入  "+signals.CaptureLabel)+
+        string info=summaryTitle.Text+"\r\n"+(!preferNew ? "已关闭自动切换" : guard.Reason ?? "没有检测到会阻止切换的占用")+
+            (signals.CaptureLabel==null || (guard.Code!="virtual_monitor" && guard.Code!="capture") ? "" : "\r\n正在使用  "+signals.CaptureLabel)+
             "\r\n播放会话  "+signals.Sessions+"    当前策略  "+(preferNew ? autonomyLabels[autonomy+1] : "手动")+
-            "\r\n\r\n默认播放  "+NameFor(defaultOut,0)+"\r\n默认录音  "+NameFor(defaultIn,1)+
+            "\r\n\r\n默认输出  "+NameFor(defaultOut,0)+"\r\n默认输入  "+NameFor(defaultIn,1)+
             (lastDecision==null ? "" : "\r\n\r\n最近一次判断\r\n"+lastDecision)+
-            "\r\n\r\n手动选择保持 30 秒后才计入偏好。试听、导入记录和已撤销的短暂切换不会提高自动等级。";
-        if (guard.Code=="virtual_monitor") info+="\r\n当前虚拟输入非默认，活动进程与 Windows Audio 服务一致。默认保留输出，可在切换设置开启需确认的建议。保留输入和音量。";
-        MessageBox.Show(this,info,"当前判断依据",MessageBoxButtons.OK,MessageBoxIcon.Information);
+            "\r\n\r\n手动选择保持 30 秒后才计入偏好。短暂试听不会提高自动切换的优先级。";
+        if (guard.Code=="virtual_monitor") info+="\r\n这条虚拟输入由 Windows 音频服务使用。可在设置中允许先询问再切换输出，不改话筒和音量。";
+        MessageBox.Show(this,info,"切换详情",MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
-    HeroTile hero;
-    PillButton roleButton, balance, fx,eqShortcut;
-    readonly Card[] lane = new Card[2];
-    readonly Caption[] laneName = new Caption[2], laneValue = new Caption[2];
-    readonly PillButton[] picker = new PillButton[2], route = new PillButton[2], mute = new PillButton[2];
-    readonly FlatSlider[] volume = new FlatSlider[2];
-    readonly LevelMeter[] meter = new LevelMeter[2];
-    readonly AudioCore.PeakMeter[] peaks = { new AudioCore.PeakMeter(), new AudioCore.PeakMeter() };
-    readonly AudioItem[] chosen = new AudioItem[2];
-    readonly List<AudioItem>[] choices = new List<AudioItem>[] { new List<AudioItem>(), new List<AudioItem>() };
 
-    void BuildDevices(Control page)
+    void BuildDevices(Surface page)
     {
-        counts = Cap(page, "", 14f, true, Tone.Ink);
-        showAll = new ToggleSwitch { Text = "显示其他接口", AccessibleName = "显示其他接口" };
-        showAll.CheckedChanged += delegate { portSignature = null; bus.Publish(ScanReason.Refresh); };
-        page.Controls.Add(showAll);
-        devices = new DeviceList();
-        devices.SelectionChanged += delegate { ShowSelection(); };
-        page.Controls.Add(devices);
-        status = Cap(this,"",9f,false,Tone.Muted);
+        page.BackColor=Theme.Surface;
+        page.Divide=true;
+        findButton=Pill(this,"缺少设备？",ButtonLook.Link,"查找未列出的设备",FindMissingDevices);
+        findButton.Symbol=Mark.Search;
+        Describe(findButton,"查看 Windows 里已禁用、未插入或暂时断开的设备");
+        mixerButton=Pill(this,"音量混合器",ButtonLook.Link,"打开 Windows 音量混合器",()=>Process.Start("ms-settings:apps-volume"));
+        mixerButton.Symbol=Mark.Mixer;
+        refreshButton=Pill(this,"刷新",ButtonLook.Link,"刷新设备，F5",RequestRefresh);
+        refreshButton.Symbol=Mark.Refresh;
+        Describe(refreshButton,"重新查找设备  F5");
+        status=Cap(this,"",9.5f,false,Tone.Muted);
         status.AccessibleRole=AccessibleRole.StatusBar;
-        historyButton=Pill(this,"时间线与撤销",ButtonLook.Soft,"查看时间线与撤销",ShowDecisions);
-        summary=new Card();
-        page.Controls.Add(summary);
-        summaryTitle=Cap(summary,"识别中",10.5f,true,Tone.Good);
-        summaryReason=Cap(summary,"",9f,false,Tone.Muted);
-        summaryReason.Wrap=true;
-        summaryAction=Pill(summary,"切换设置",ButtonLook.Soft,"切换设置或确认当前建议",delegate {
-            if (pendingRoute==null) rail.Index=1; else AcceptOffer();
-        });
-        detailsButton=Pill(summary,"判断依据",ButtonLook.Ghost,"查看判断依据和占用端口",ShowBasis);
-        Describe(rail,"Ctrl + 1 至 4 切换页面，F5 刷新设备");
-        Describe(showAll,"显示隐藏的板载、显示器和虚拟端口");
-        heroCard = new Card();
-        page.Controls.Add(heroCard);
-        hero = new HeroTile();
-        heroCard.Controls.Add(hero);
-        heroName = Cap(heroCard, "", 11.5f, true, Tone.Ink);
-        heroDetail = Cap(heroCard, "", 9f, false, Tone.Muted);
-        roleButton = new PillButton { Text = "识别用途", Kind = ButtonLook.Soft, AccessibleName = "设备用途" };
-        roleButton.Click += delegate { PickRole(); };
-        heroCard.Controls.Add(roleButton);
-        eqShortcut=Pill(heroCard,"耳机 EQ",ButtonLook.Soft,"查看此端口的耳机 EQ",delegate {
-            var port=Chosen(0);
-            rail.Index=TunePageIndex; SelectTuneTab(2);
-            if (port!=null) {
-                var target=outputBox.Items.Cast<TuneEndpoint>().FirstOrDefault(p=>Same(p.Port.Id,port.Id));
-                if (target!=null) outputBox.SelectedItem=target;
-            }
-        });
-        for (int f = 0; f < 2; f++) BuildLane(page, f);
-    }
-
-    void BuildLane(Control page, int f)
-    {
-        int flow = f;
-        string word = f == 0 ? "播放" : "录音";
-        lane[f] = new Card();
-        page.Controls.Add(lane[f]);
-        laneName[f] = Cap(lane[f], word, 11f, true, Tone.Ink);
-        picker[f] = new PillButton { Kind = ButtonLook.Ghost, Glyph = "", AccessibleName = word + "端口" };
-        picker[f].Click += delegate { PickPort(flow); };
-        lane[f].Controls.Add(picker[f]);
-        volume[f] = new FlatSlider { AccessibleName = word + "音量" };
-        volume[f].ValueChanged += delegate
-        {
-            if (busy) return;
-            Act(() =>
-            {
-                var p = Chosen(flow);
-                if (p == null) return;
-                int n = volume[flow].Value;
-                quietUntil = clock.ElapsedMilliseconds + 30000;
-                if (ramp!=null && Same(ramp.Endpoint,p.Id)) StopLanding();
-                audio.SetLevel(p.Id,n);
-                n=audio.Level(p.Id);
-                if (!volume[flow].Dragging) volume[flow].Set(n);
-                if (flow==0 && Selected()!=null && !Selected().Virtual) QueueComfort(Selected().Key,p.Id,n,1500);
-                laneValue[flow].Text = n + " %";
-            }, false);
-        };
-        lane[f].Controls.Add(volume[f]);
-        laneValue[f] = Cap(lane[f], "—", 10f, true, Tone.Ink);
-        laneValue[f].Align = ContentAlignment.MiddleRight;
-        meter[f] = new LevelMeter();
-        lane[f].Controls.Add(meter[f]);
-        route[f] = Pill(lane[f], "设为默认", ButtonLook.Soft, word + "设为默认", () => SetDefault(Chosen(flow)));
-        mute[f] = Pill(lane[f], "静音", ButtonLook.Soft, word + "静音", () => Toggle(Chosen(flow)));
-        if (f == 0)
-        {
-            balance = Pill(lane[f], "左右平衡…", ButtonLook.Soft, "左右平衡", AdjustBalance);
-            fx = Pill(lane[f], "声音增强…", ButtonLook.Soft, "声音增强", Enhancements);
+        historyButton=Pill(this,"切换记录",ButtonLook.Link,"切换记录与撤销",ShowDecisions);
+        historyButton.Symbol=Mark.History;
+        Describe(historyButton,"查看切换记录，撤销上一次自动切换");
+        for (int f=0;f<2;f++) BuildLane(page,f);
+        communication=new Surface { Rule=true };
+        page.Controls.Add(communication);
+        commTitle=Cap(communication,"通话设备",10.5f,true,Tone.Ink);
+        for (int f=0;f<2;f++) {
+            int flow=f;
+            callLabel[f]=Cap(communication,f==0 ? "输出" : "输入",9.5f,false,Tone.Muted);
+            calls[f]=Pill(communication,"未指定",ButtonLook.Menu,f==0 ? "选择通话输出" : "选择通话输入",()=>PickCall(flow));
         }
+        summary=new Surface { Rule=true };
+        page.Controls.Add(summary);
+        summaryTitle=Cap(summary,"自动切换",10.5f,true,Tone.Ink);
+        summaryReason=Cap(summary,"正在读取设备…",9.5f,false,Tone.Muted);
+        summaryAction=Pill(summary,"接受建议",ButtonLook.Solid,"接受建议",AcceptOffer);
+        summaryAction.Visible=false;
+        detailsButton=Pill(summary,"详情",ButtonLook.Link,"查看自动切换判断依据",ShowBasis);
+        detailsButton.Symbol=Mark.Info;
+    }
+    void RequestRefresh()
+    {
+        refreshing=true;
+        refreshButton.Text="刷新中";
+        refreshButton.Enabled=false;
+        bus.Publish(ScanReason.Refresh);
+    }
+    void EndRefresh()
+    {
+        refreshing=false;
+        refreshButton.Enabled=true;
+        refreshButton.Text="刷新";
+    }
+    void PickCall(int flow)
+    {
+        var options=ports[flow].Where(p=>p.Available).ToList();
+        string actual=flow==0 ? defaultOut : defaultIn;
+        var roles=flow==0 ? expectedOutputs : expectedInputs;
+        if (options.Count==0 || roles==null) return;
+        var current=options.FirstOrDefault(p=>Same(p.Port.Id,actual));
+        if (current==null) { Fail("请先选择默认设备。"); return; }
+        int active=options.FindIndex(p=>Same(p.Port.Id,roles[2]));
+        var names=options.Select(p=>p.Title).ToList();
+        names.Insert(0,"跟随默认"+(flow==0 ? "输出" : "输入"));
+        int index=FollowsDefault(flow,roles) ? 0 : active<0 ? -1 : active+1;
+        ThemedMenu.Choose(calls[flow],names,index,n=>{
+            if (n==0) RequestSwitch(current.Port,RouteScope.Follow);
+            else RequestSwitch(options[n-1].Port,RouteScope.Calls);
+        });
+    }
+    void BuildLane(Surface page,int f)
+    {
+        int flow=f;
+        string label=f==0 ? "输出" : "输入";
+        lane[f]=new Surface { Deck=true,Divider=f==1 };
+        page.Controls.Add(lane[f]);
+        laneName[f]=Cap(lane[f],"默认"+label,10f,true,Tone.Ink);
+        laneName[f].FixedInk=Theme.DeckLabel;
+        activeName[f]=Cap(lane[f],"正在读取…",14.5f,true,Tone.Ink);
+        activeName[f].FixedInk=Theme.DeckInk;
+        activeName[f].AccessibleName="默认"+label;
+        meter[f]=new LevelMeter { AccessibleName=label+"峰值电平" };
+        lane[f].Controls.Add(meter[f]);
+        mute[f]=new PillButton { Text="静音",Kind=ButtonLook.Deck,Symbol=f==0 ? Mark.Speaker : Mark.Mic,
+            Enabled=false,AccessibleName=label+"静音" };
+        mute[f].Click+=delegate { SetCurrentMute(flow,!mute[flow].On); };
+        lane[f].Controls.Add(mute[f]);
+        laneValue[f]=Cap(lane[f],"—",29f,false,Tone.Ink);
+        laneValue[f].Align=ContentAlignment.MiddleRight;
+        laneValue[f].Numeric=true;
+        laneValue[f].FixedInk=Theme.DeckInk;
+        unit[f]=Cap(lane[f],"%",11f,false,Tone.Ink);
+        unit[f].Numeric=true; unit[f].FixedInk=Theme.DeckLabel;
+        volume[f]=new FlatSlider { AccessibleName=label+"音量",Fader=true,Enabled=false };
+        writers[f]=new VolumeWriter(audio,flow,(id,n)=>{
+            if (closing || IsDisposed || chosen[flow]==null || !Same(id,chosen[flow].Id)) return;
+            levelRevision[flow]++;
+            if (!volume[flow].Dragging) {
+                volume[flow].Set(n); laneValue[flow].Text=n.ToString();
+            }
+            if (quick!=null && !quick.IsDisposed) quick.Sync(flow,n,mute[flow].Enabled ? (bool?)mutedState[flow] : null);
+            var group=groups.FirstOrDefault(g=>!g.Virtual && ContainsId(g.Outputs,id));
+            if (flow==0 && group!=null) QueueComfort(group.Key,id,n,1500);
+        },message=>{
+            if (closing || IsDisposed) return;
+            volume[flow].CancelDrag(); Fail(message); bus.Publish(ScanReason.Refresh);
+        });
+        volume[f].ValueChanged+=delegate { ChangeLevel(flow,volume[flow].Value,volume[flow].Dragging); };
+        volume[f].DragEnded+=delegate { writers[flow].Flush(); };
+        lane[f].Controls.Add(volume[f]);
+
+        listTitle[f]=Cap(page,"切换"+label,10.5f,true,Tone.Ink);
+        listCount[f]=Cap(page,"",9f,false,Tone.Muted);
+        lists[f]=new DeviceList(flow,hints);
+        lists[f].Chosen+=row=>SetDefault(row.Port);
+        lists[f].Inspected+=row=>Act(()=>InspectPort(row),false);
+        page.Controls.Add(lists[f]);
     }
 
-    void PickRole()
+    void ChangeLevel(int flow,int value,bool dragging)
     {
-        var g = Selected();
-        if (g == null) return;
-        ThemedMenu.Choose(roleButton, modeText, Array.IndexOf(modes, SmartPolicy.Mode(g)), n =>
-            Act(() => { SmartPolicy.SetMode(g, modes[n]); portSignature = null; }));
+        if (chosen[flow]==null) return;
+        quietUntil=clock.ElapsedMilliseconds+30000;
+        if (ramp!=null && Same(ramp.Endpoint,chosen[flow].Id)) StopLanding();
+        levelRevision[flow]++;
+        laneValue[flow].Text=value.ToString();
+        writers[flow].Push(value,dragging);
     }
-    void PickPort(int flow)
+    void SetCurrentMute(int flow,bool desired)
     {
-        var list = choices[flow];
-        var g = Selected();
-        if (g == null || list.Count == 0) return;
-        var names = list.Select(p => p.Name).ToList();
-        int current = list.FindIndex(p => chosen[flow] != null && Same(p.Id, chosen[flow].Id));
-        ThemedMenu.Choose(picker[flow], names, current, n => Act(() =>
-        {
-            chosen[flow] = list[n];
-            SmartPolicy.Remember(g, flow, list[n].Id);
-            RefreshLevels();
-        }, false));
+        var port=chosen[flow];
+        if (port!=null) SetDefaultMute(port,desired);
     }
-
+    void FitName(int f)
+    {
+        var name=activeName[f];
+        float pt=14.5f;
+        while(pt>11 && Theme.Measure(name.Text,Theme.Face(this,pt,FontStyle.Bold))>name.Width) pt-=.5f;
+        if (name.Pt!=pt) { name.Pt=pt; name.Invalidate(); }
+    }
     void LayoutDevices(Control page)
     {
-        int pad = P(28), gap = P(20), vgap = P(12), w = page.Width, h = page.Height;
-        counts.SetBounds(pad, P(20), Math.Max(0, w - 2 * pad - P(210)), P(34));
-        showAll.SetBounds(w - pad - P(190), P(22), P(190), P(30));
-        int top = P(64), bottom = h - P(6);
-        int listW = Math.Max(P(250), (w - 2 * pad - gap) * 41 / 100);
-        int summaryH=P(144);
-        devices.SetBounds(pad,top,listW,Math.Max(0,bottom-top-summaryH-vgap));
-        summary.SetBounds(pad,bottom-summaryH,listW,summaryH);
-        summaryTitle.SetBounds(P(16),P(10),listW-P(32),P(28));
-        summaryReason.SetBounds(P(16),P(40),listW-P(32),P(48));
-        int actionW=(listW-P(40))/2;
-        summaryAction.SetBounds(P(16),P(96),actionW,P(32));
-        detailsButton.SetBounds(P(24)+actionW,P(96),actionW,P(32));
-        int x = pad + listW + gap, cw = Math.Max(0, w - x - pad);
-        int heroH = P(112), rem = Math.Max(0, bottom - top - heroH - 2 * vgap);
-        int playH = Math.Max(P(150), rem / 2), capH = Math.Max(P(150), rem - playH);
-        heroCard.SetBounds(x, top, cw, heroH);
-        lane[0].SetBounds(x, top + heroH + vgap, cw, playH);
-        lane[1].SetBounds(x, top + heroH + vgap + playH + vgap, cw, capH);
-        int textW = Math.Max(0, cw - P(92) - P(18));
-        hero.SetBounds(P(18), (heroH - P(60)) / 2, P(60), P(60));
-        heroName.SetBounds(P(92), P(9), textW, P(30));
-        heroDetail.SetBounds(P(92), P(40), textW, P(22));
-        int roleWidth=Math.Min(P(250),Math.Max(P(80),textW-P(94)));
-        roleButton.SetBounds(P(92),P(70),roleWidth,P(30));
-        eqShortcut.SetBounds(roleButton.Right+P(6),P(70),Math.Min(P(88),Math.Max(0,textW-roleWidth-P(6))),P(30));
-        for (int f = 0; f < 2; f++)
-        {
-            int m = P(18), iw = Math.Max(0, cw - 2 * m), ch = lane[f].Height;
-            int rows = P(32) + P(32) + P(12) + P(32);
-            int ig = Math.Max(P(8), Math.Min(P(22), (ch - rows - P(20)) / 3));
-            int y = Math.Max(P(10), (ch - rows - 3 * ig) / 2);
-            laneName[f].SetBounds(m, y, P(56), P(32));
-            picker[f].SetBounds(m + P(60), y, Math.Max(0, iw - P(60)), P(32));
-            y += P(32) + ig;
-            volume[f].SetBounds(m - P(10), y, Math.Max(0, iw - P(50)), P(32));
-            laneValue[f].SetBounds(cw - m - P(56), y, P(56), P(32));
-            y += P(32) + ig;
-            meter[f].SetBounds(m, y, iw, P(12));
-            y += P(12) + ig;
-            PillButton[] row = f == 0 ? new PillButton[] { route[0], mute[0], balance, fx } : new PillButton[] { route[1], mute[1] };
-            int bg = P(8), bw = (iw - (row.Length - 1) * bg) / row.Length, by = y;
-            if (f == 1) bw = Math.Min(bw, P(150));
-            // Playback has four labels of different length: each gets its own width, and the spare room is shared evenly.
-            int[] label = f == 0 ? new[] { P(58), P(44), P(72), P(72) } : null;
-            int labels = 0;
-            if (label != null) foreach (int v in label) labels += v;
-            bool fit = label != null && labels + (row.Length - 1) * bg <= iw;
-            int spare = fit ? (iw - (row.Length - 1) * bg - labels) / row.Length : 0;
-            int px = m;
-            for (int i = 0; i < row.Length; i++)
-            {
-                int bwi = fit ? label[i] + spare : bw;
-                row[i].SetBounds(px, by, bwi, P(32)); px += bwi + bg;
-            }
+        int mid=page.Width/2,h=page.Height;
+        bool small=h<P(555),tiny=h<P(390);
+        int top=P(small ? 116 : 146),head=P(small ? 32 : 45),x=P(24);
+        int bottom=h-P(8);
+        int row=Math.Min(P(43),Math.Max(P(36),(bottom-top-head)/Math.Max(1,ports[0].Count)));
+        int summaryH=P(tiny ? 40 : small ? 59 : 82),commH=P(tiny ? 80 : small ? 108 : 144);
+        int callY=h-commH-summaryH;
+        for (int f=0;f<2;f++) {
+            int start=f*mid,cw=f==0 ? mid : page.Width-mid;
+            int pad=P(26),iw=cw-2*pad;
+            lane[f].SetBounds(start,0,cw,top);
+            int y=P(small ? 8 : 15),buttonW=P(92);
+            laneName[f].SetBounds(pad,y,P(66),P(28));
+            meter[f].SetBounds(pad+P(74),y,Math.Min(P(122),Math.Max(0,iw-buttonW-P(89))),P(28));
+            mute[f].SetBounds(cw-pad-buttonW,y,buttonW,P(28));
+            int baseY=top-P(small ? 77 : 94);
+            activeName[f].SetBounds(pad,baseY,Math.Max(0,iw-P(107)),P(38));
+            FitName(f);
+            laneValue[f].Pt=small ? 25f : 29f;
+            laneValue[f].SetBounds(cw-pad-P(104),baseY-P(small ? 2 : 8),P(83),P(small ? 41 : 51));
+            unit[f].SetBounds(cw-pad-P(17),baseY+P(10),P(19),P(24));
+            volume[f].SetBounds(pad-P(10),top-P(small ? 45 : 53),iw+P(20),P(39));
+            listTitle[f].SetBounds(start+x,top+P(2),P(64),head-P(2));
+            listCount[f].SetBounds(start+x+P(69),top+P(3),P(65),head-P(3));
+            int room=(f==0 ? bottom : callY-P(small ? 4 : 6))-top-head;
+            int count=ports[f].Count;
+            int itemHeight=row;
+            if (count>0 && room/count>=P(31)) itemHeight=Math.Min(row,room/count);
+            int full=Math.Max(1,room/Math.Max(1,itemHeight));
+            if (count>full) itemHeight=Math.Min(P(43),room/full);
+            lists[f].RowHeight=Math.Max(P(30),itemHeight);
+            lists[f].SetBounds(start+P(14),top+head,cw-P(28),Math.Max(P(36),count>full ? full*itemHeight : room));
         }
+        int left=mid+x,width=page.Width-left-x;
+        communication.SetBounds(left,callY,width,commH);
+        commTitle.Visible=!tiny;
+        commTitle.SetBounds(0,P(small ? 2 : 9),width,P(28));
+        for(int f=0;f<2;f++) {
+            int cy=P(tiny ? 6+36*f : small ? 32+36*f : 44+44*f),ch=P(small ? 31 : 35);
+            int start=P(tiny ? 68 : 58);
+            callLabel[f].Text=(tiny ? "通话" : "")+(f==0 ? "输出" : "输入");
+            callLabel[f].SetBounds(0,cy,start-P(5),ch);
+            calls[f].SetBounds(start,cy,width-start,ch);
+        }
+        summary.SetBounds(left,h-summaryH,width,summaryH);
+        int sy=P(tiny ? 6 : small ? 2 : 10);
+        summaryReason.Visible=!tiny;
+        summaryTitle.SetBounds(0,sy,width-P(tiny && summaryAction.Visible ? 190 : 98),P(28));
+        detailsButton.SetBounds(width-P(88),sy,P(88),P(28));
+        summaryReason.SetBounds(0,sy+P(26),Math.Max(0,width-(summaryAction.Visible ? P(106) : 0)),P(27));
+        summaryAction.SetBounds(width-P(tiny ? 188 : 100),sy+P(tiny ? 0 : 28),P(tiny ? 92 : 100),P(29));
     }
 }
 
-// Plain page background that hosts one page of the window.
 internal sealed class Surface : Panel
 {
+    public bool Deck,Divider,Divide,Rule;
     public Surface()
     {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        BackColor = Theme.Window;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw,true);
+        BackColor=Theme.Window;
     }
-}
-
-// Rounded icon tile for the selected device. Live fills it with the accent color.
-internal sealed class HeroTile : UiControl
-{
-    public string Glyph = "";
-    public bool Live;
-    public HeroTile() { SetStyle(ControlStyles.Selectable, false); TabStop = false; }
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void OnPaintBackground(PaintEventArgs e)
     {
-        var g = e.Graphics; Theme.Quality(g);
-        Theme.Fill(g, new RectangleF(0, 0, Width, Height), 16 * Theme.K(this), Live ? Theme.Accent : Theme.SurfaceHi);
-        Theme.Draw(g, Glyph, Theme.Icons(22f), ClientRectangle, Live ? Theme.OnAccent : Theme.Accent, TextFormatFlags.HorizontalCenter);
+        using(var back=new SolidBrush(Deck ? Theme.Deck : Rule || Divide ? Theme.Surface : BackColor))
+            e.Graphics.FillRectangle(back,e.ClipRectangle);
+        using(var line=new Pen(Deck ? Theme.DeckRule : Theme.Border)) {
+            if (Divider) e.Graphics.DrawLine(line,0,0,0,Height);
+            if (Divide) e.Graphics.DrawLine(line,Width/2,0,Width/2,Height);
+            if (Rule) e.Graphics.DrawLine(line,0,0,Width,0);
+        }
     }
 }

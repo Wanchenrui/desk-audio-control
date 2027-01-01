@@ -1,0 +1,10 @@
+# Keep the embedded EQ tables byte-identical on Windows and in source archives.
+.gitattributes text eol=lf
+*.txt      text eol=lf
+*.cs       text eol=lf
+*.ps1      text eol=lf
+*.md       text eol=lf
+*.yml      text eol=lf
+*.manifest text eol=lf
+*.ico      binary
+*.png      binary

@@ -1,115 +1,103 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
-// Left rail: brand, page navigation and a live summary of the Windows defaults.
+// A horizontal strip of real, focusable page tabs. Ctrl+1..4 and the arrow
+// keys keep working when the form opens on a different page.
 internal sealed class NavRail : UiControl
 {
-    sealed class Entry { public string Glyph, Text; public bool Badge; }
-    readonly List<Entry> entries = new List<Entry>();
-    int index, hot = -1;
-    string outName = "", inName = "";
-    public string Version = "";
+    sealed class Tab : ActionControl
+    {
+        public bool Active,Badge;
+        public Tab() { AccessibleRole=AccessibleRole.PageTab; }
+        sealed class TabPeer : Peer
+        {
+            public TabPeer(Tab tab) : base(tab) {}
+            public override AccessibleStates State { get { return base.State | (((Tab)Owner).Active ? AccessibleStates.Selected : 0); } }
+        }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new TabPeer(this); }
+        protected override bool IsInputKey(Keys key)
+        {
+            return key==Keys.Left || key==Keys.Right || key==Keys.Up || key==Keys.Down || base.IsInputKey(key);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (((NavRail)Parent).Advance(e.KeyData,true)) e.Handled=true;
+            else base.OnKeyDown(e);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            float k=Theme.K(this);
+            var g=e.Graphics;
+            Font font=Theme.Face(this,10.5f,Active ? FontStyle.Bold : FontStyle.Regular);
+            var box=ClientRectangle; box.Height-=Theme.Px(this,2);
+            if (Hot && !Active) Theme.Fill(g,new RectangleF(4*k,7*k,Width-8*k,Height-14*k),4*k,Theme.SurfaceHi);
+            Theme.Draw(g,Text,font,box,Active || Hot ? Theme.Ink : Theme.Muted,TextFormatFlags.HorizontalCenter);
+            int width=Theme.Measure(Text,font);
+            if (Active) using(var bar=new SolidBrush(Theme.Accent))
+                g.FillRectangle(bar,(Width-width)/2,Height-Theme.Px(this,3),width,Theme.Px(this,3));
+            if (Badge) using(var dot=new SolidBrush(Theme.Accent)) {
+                Theme.Quality(g); g.FillEllipse(dot,(Width+width)/2+4*k,Height/2-9*k,5*k,5*k);
+            }
+            if (Ringed) Theme.Ring(g,new RectangleF(5*k,5*k,Width-10*k,Height-10*k),3*k,k);
+        }
+    }
+    readonly List<Tab> entries=new List<Tab>();
+    int index;
     public event EventHandler IndexChanged;
-
-    public NavRail() { AccessibleRole = AccessibleRole.PageTabList; AccessibleName = "导航"; }
-    public void Add(string glyph, string text) { entries.Add(new Entry { Glyph = glyph, Text = text }); Invalidate(); }
+    public NavRail()
+    {
+        AccessibleRole=AccessibleRole.PageTabList;
+        AccessibleName="页面"; TabStop=false;
+        Text="桌面音频页面";
+    }
+    public void Add(string text)
+    {
+        int at=entries.Count;
+        var tab=new Tab { Text=text,AccessibleName=text,AccessibleDescription="Ctrl + "+(at+1),Active=at==0,TabStop=at==0 };
+        tab.Click+=delegate { Index=at; };
+        entries.Add(tab); Controls.Add(tab); Arrange();
+    }
     public int Index
     {
         get { return index; }
-        set
-        {
-            if (value < 0 || value >= entries.Count || value == index) return;
-            index = value; Invalidate();
-            EventHandler h = IndexChanged; if (h != null) h(this, EventArgs.Empty);
+        set {
+            if (index==value || value<0 || value>=entries.Count) return;
+            index=value;
+            for(int i=0;i<entries.Count;i++) {
+                var tab=entries[i];
+                tab.TabStop=tab.Active=i==value; tab.Invalidate();
+            }
+            var change=IndexChanged; if (change!=null) change(this,EventArgs.Empty);
         }
     }
-    public void Badge(int i, bool on)
+    bool Advance(Keys key,bool moveFocus)
     {
-        if (i >= 0 && i < entries.Count && entries[i].Badge != on) { entries[i].Badge = on; Invalidate(); }
+        if (key==Keys.Left || key==Keys.Up) Index=index-1;
+        else if (key==Keys.Right || key==Keys.Down) Index=index+1;
+        else return false;
+        if (moveFocus) entries[index].Focus();
+        return true;
     }
-    public void Defaults(string output, string input)
+    protected override bool IsInputKey(Keys key)
     {
-        if (outName == output && inName == input) return;
-        outName = output; inName = input; Invalidate();
+        return key==Keys.Left || key==Keys.Right || key==Keys.Up || key==Keys.Down || base.IsInputKey(key);
     }
-
-    Rectangle Slot(int i)
+    protected override void OnKeyDown(KeyEventArgs e) { if (Advance(e.KeyData,false)) e.Handled=true; base.OnKeyDown(e); }
+    public void Badge(int i,bool visible)
     {
-        float k = Theme.K(this);
-        return new Rectangle((int)(12 * k), (int)((96 + i * 48) * k), Width - (int)(24 * k), (int)(44 * k));
-    }
-    int HitTest(Point p)
-    {
-        for (int i = 0; i < entries.Count; i++) if (Slot(i).Contains(p)) return i;
-        return -1;
-    }
-    protected override void OnMouseMove(MouseEventArgs e)
-    {
-        base.OnMouseMove(e);
-        int i = HitTest(e.Location);
-        if (i != hot) { hot = i; Cursor = i < 0 ? Cursors.Default : Cursors.Hand; Invalidate(); }
-    }
-    protected override void OnMouseLeave(EventArgs e)
-    {
-        base.OnMouseLeave(e);
-        if (hot != -1) { hot = -1; Invalidate(); }
-    }
-    protected override void OnMouseDown(MouseEventArgs e)
-    {
-        base.OnMouseDown(e);
-        int i = HitTest(e.Location);
-        if (e.Button == MouseButtons.Left && i >= 0) { Focus(); Index = i; }
-    }
-    protected override bool IsInputKey(Keys key) { return key == Keys.Up || key == Keys.Down || base.IsInputKey(key); }
-    protected override void OnKeyDown(KeyEventArgs e)
-    {
-        if (e.KeyCode == Keys.Up) { Index = index - 1; e.Handled = true; }
-        else if (e.KeyCode == Keys.Down) { Index = index + 1; e.Handled = true; }
-        base.OnKeyDown(e);
-    }
-
-    void Footer(Graphics g, string label, string name, int y, float k)
-    {
-        int x = (int)(22 * k), w = Width - (int)(44 * k);
-        Theme.Draw(g, label, Theme.Face(8f), new Rectangle(x, y, w, (int)(16 * k)), Theme.Muted, TextFormatFlags.Left);
-        Theme.Draw(g, String.IsNullOrEmpty(name) ? "无" : name, Theme.Face(9.5f), new Rectangle(x, y + (int)(17 * k), w, (int)(43 * k)), Theme.Ink, TextFormatFlags.Left | TextFormatFlags.WordBreak,false);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics; Theme.Quality(g); float k = Theme.K(this);
-        g.Clear(Theme.Surface);
-        using (var line = new Pen(Theme.Border, k)) g.DrawLine(line, Width - k, 0, Width - k, Height);
-
-        float d = 36 * k, bx = 22 * k, by = 26 * k, cx = bx + d / 2, cy = by + d / 2;
-        using (var b = new SolidBrush(Theme.Accent)) g.FillEllipse(b, bx, by, d, d);
-        using (var bar = new Pen(Theme.OnAccent, 2.6f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-        {
-            g.DrawLine(bar, cx - 7 * k, cy - 3.5f * k, cx - 7 * k, cy + 3.5f * k);
-            g.DrawLine(bar, cx, cy - 8 * k, cx, cy + 8 * k);
-            g.DrawLine(bar, cx + 7 * k, cy - 5 * k, cx + 7 * k, cy + 5 * k);
+        if (i>=0 && i<entries.Count && entries[i].Badge!=visible) {
+            entries[i].Badge=visible; entries[i].Invalidate();
         }
-        int tx = (int)(70 * k), tw = Width - (int)(82 * k);
-        Theme.Draw(g, "桌面音频", Theme.Face(12f, FontStyle.Bold), new Rectangle(tx, (int)(24 * k), tw, (int)(24 * k)), Theme.Ink, TextFormatFlags.Left);
-        Theme.Draw(g, "DeskAudio" + (Version.Length > 0 ? " · v" + Version : ""), Theme.Face(8f), new Rectangle(tx, (int)(48 * k), tw, (int)(18 * k)), Theme.Muted, TextFormatFlags.Left);
-
-        for (int i = 0; i < entries.Count; i++)
-        {
-            var s = Slot(i); bool on = i == index;
-            if (on || i == hot) Theme.Fill(g, s, 12 * k, on ? Theme.AccentSoft : Theme.SurfaceHi);
-            if (on) Theme.Fill(g, new RectangleF(s.X + 3 * k, s.Y + (s.Height - 18 * k) / 2f, 3 * k, 18 * k), 1.5f * k, Theme.Accent);
-            Theme.Draw(g, entries[i].Glyph, Theme.Icons(12f), new Rectangle(s.X + (int)(16 * k), s.Y, (int)(24 * k), s.Height), on ? Theme.Accent : Theme.Muted, TextFormatFlags.Left);
-            Theme.Draw(g, entries[i].Text, Theme.Face(9.5f, on ? FontStyle.Bold : FontStyle.Regular), new Rectangle(s.X + (int)(52 * k), s.Y, s.Width - (int)(76 * k), s.Height), on ? Theme.Accent : Theme.Ink, TextFormatFlags.Left);
-            if (entries[i].Badge) using (var b = new SolidBrush(Theme.Warn)) g.FillEllipse(b, s.Right - 20 * k, s.Y + (s.Height - 8 * k) / 2f, 8 * k, 8 * k);
-            if (on && Ringed) Theme.Ring(g, new RectangleF(s.X - k, s.Y - k, s.Width + 2 * k, s.Height + 2 * k), 13 * k, k);
-        }
-
-        int fy = Height - (int)(158 * k);
-        using (var line = new Pen(Theme.Border, k)) g.DrawLine(line, 20 * k, fy, Width - 20 * k, fy);
-        Footer(g, "默认输出", outName, fy + (int)(14 * k), k);
-        Footer(g, "默认输入", inName, fy + (int)(83 * k), k);
     }
+    void Arrange()
+    {
+        int x=Theme.Px(this,8);
+        foreach(var tab in entries) {
+            int width=Math.Max(Theme.Px(this,72),Theme.Measure(tab.Text,Theme.Face(this,10.5f,FontStyle.Bold))+Theme.Px(this,36));
+            tab.SetBounds(x,0,width,Height); x+=width;
+        }
+    }
+    protected override void OnResize(EventArgs e) { base.OnResize(e); Arrange(); }
 }

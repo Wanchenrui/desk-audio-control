@@ -7,7 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-// Update page: installed version, background check and access to the private repository.
+// Installed version, background checks and optional release access.
 internal sealed class UpdatePage : Panel
 {
     const string TokenCreationPage = "https://github.com/settings/personal-access-tokens/new?name=DeskAudio%20updates&target_name=Wanchenrui&contents=read";
@@ -18,7 +18,9 @@ internal sealed class UpdatePage : Panel
     readonly CancellationTokenSource lifetime = new CancellationTokenSource();
     UpdateResult availableRelease;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly Card versionCard = new Card(), accessCard = new Card();
+    readonly Surface versionCard = new Surface { Rule=true }, accessCard = new Surface { Rule=true };
+    readonly PillButton options=new PillButton();
+    bool expanded;
     readonly Caption title = new Caption(), heading = new Caption(), status = new Caption(), lastCheck = new Caption();
     readonly Caption accessHeading = new Caption(), accessBody = new Caption();
     readonly ToggleSwitch automatic = new ToggleSwitch(), signedIn = new ToggleSwitch();
@@ -33,10 +35,13 @@ internal sealed class UpdatePage : Panel
         this.notify = notify;
         this.exitForUpdate = exitForUpdate;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        Controls.Add(title); Controls.Add(versionCard); Controls.Add(accessCard);
-        title.Text = "更新"; title.Pt = 14f; title.Bold = true;
-        heading.Text = "桌面音频  v" + version; heading.Pt = 11f; heading.Bold = true;
-        status.Wrap = true;
+        AutoScroll=true;
+        Controls.Add(title); Controls.Add(versionCard); Controls.Add(options); Controls.Add(accessCard);
+        title.Text = "版本更新"; title.Pt = 14f; title.Bold = true;
+        heading.Text = "桌面音频  v" + version; heading.Pt = 12.5f; heading.Bold = true;
+        status.Wrap=true; status.Pt=10f;
+        Setup(options,"更新源设置",ButtonLook.Link,delegate { expanded=!expanded; Arrange(); });
+        accessCard.Visible=false;
         string saved = LocalSettings.Get("UpdateStatusVersion") == version ? LocalSettings.Get("UpdateStatus") : null;
         status.Text = String.IsNullOrWhiteSpace(saved) ? "尚未检查此版本。" : saved;
         lastCheck.Role = Tone.Muted; lastCheck.Pt = 8.5f;
@@ -45,7 +50,7 @@ internal sealed class UpdatePage : Panel
         Setup(install, "更新并重启", ButtonLook.Solid, Install);
         install.Name = "InstallUpdate";
         install.Visible = false;
-        Setup(releases, "发行说明", ButtonLook.Ghost, delegate { OpenPage(pageUrl); });
+        Setup(releases, "GitHub 发布页", ButtonLook.Ghost, delegate { OpenPage(pageUrl); });
         automatic.Text = "每天在后台检查新版本"; automatic.AccessibleName = automatic.Text;
         automatic.Set(AppConfig.Store.Warning == null && LocalSettings.Get("AutomaticUpdates") != "0");
         automatic.CheckedChanged += delegate {
@@ -55,7 +60,7 @@ internal sealed class UpdatePage : Panel
         };
         versionCard.Controls.AddRange(new Control[] { heading, status, lastCheck, check, install, releases, automatic });
 
-        accessHeading.Text = "私有仓库访问"; accessHeading.Pt = 11f; accessHeading.Bold = true;
+        accessHeading.Text = "GitHub 访问权限"; accessHeading.Pt = 11f; accessHeading.Bold = true;
         signedIn.Text = "允许使用本机 GitHub 登录检查更新（Git for Windows 或 GitHub CLI）"; signedIn.AccessibleName = signedIn.Text;
         signedIn.Set(UpdateCheck.UseSignedInAccount);
         signedIn.CheckedChanged += delegate {
@@ -89,24 +94,28 @@ internal sealed class UpdatePage : Panel
     int P(float v) { return Theme.Px(this, v); }
     protected override void OnPaintBackground(PaintEventArgs e)
     {
-        using (var b = new SolidBrush(Theme.Window)) e.Graphics.FillRectangle(b, e.ClipRectangle);
+        using (var b = new SolidBrush(Theme.Surface)) e.Graphics.FillRectangle(b, e.ClipRectangle);
     }
     protected override void OnResize(EventArgs e) { base.OnResize(e); Arrange(); }
     protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); Arrange(); }
     void Arrange()
     {
-        int pad = P(28), m = P(18), gap = P(12), cw = Math.Max(0, Width - 2 * pad), iw = Math.Max(0, cw - 2 * m);
-        title.SetBounds(pad, P(20), cw, P(34));
-        int y = P(68), h1 = P(212), h2 = P(184);
+        int pad=P(28),m=0,cw=Math.Max(0,ClientSize.Width-2*pad),iw=cw;
+        int top=AutoScrollPosition.Y;
+        title.SetBounds(pad,top+P(20),cw,P(34));
+        int y=top+P(68),h1=P(212),h2=P(184);
         versionCard.SetBounds(pad, y, cw, h1);
         heading.SetBounds(m, P(10), iw, P(30));
         status.SetBounds(m, P(44), iw, P(44));
         lastCheck.SetBounds(m, P(90), iw, P(22));
         check.SetBounds(m, P(122), P(116), P(34));
         install.SetBounds(m + P(126), P(122), P(184), P(34));
-        releases.SetBounds(m + P(availableRelease == null ? 126 : 320), P(122), P(110), P(34));
+        releases.SetBounds(m + P(availableRelease == null ? 126 : 320), P(122), P(132), P(34));
         automatic.SetBounds(m, P(168), iw, P(32));
-        accessCard.SetBounds(pad, y + h1 + gap, cw, h2);
+        options.Symbol=expanded ? Mark.Down : Mark.Right; options.Invalidate();
+        options.SetBounds(pad-P(10),versionCard.Bottom,P(128),P(36));
+        accessCard.Visible=expanded;
+        accessCard.SetBounds(pad,options.Bottom+P(4),cw,h2);
         accessHeading.SetBounds(m, P(10), iw, P(30));
         signedIn.SetBounds(m, P(44), iw, P(32));
         accessBody.SetBounds(m, P(84), iw, P(44));
@@ -179,6 +188,7 @@ internal sealed class UpdatePage : Panel
     internal void ShowRelease(UpdateResult result)
     {
         status.Role = ToneOf(result.State); status.Text = result.Message;
+        if (result.State==UpdateState.NeedsAccess) expanded=true;
         pageUrl = result.PageUrl ?? UpdateCheck.ReleasesPage;
         availableRelease = result.State == UpdateState.Available && result.Package != null ? result : null;
         install.Visible = availableRelease != null;
@@ -222,8 +232,8 @@ internal sealed class UpdatePage : Panel
     {
         float k = Theme.K(this);
         Func<float, int> px = v => (int)Math.Round(v * k);
-        using (var dialog = new Form {
-            Text = "更新凭据", Font = Theme.Face(9f), BackColor = Theme.Window, ForeColor = Theme.Ink,
+        using (var dialog = new DpiWindow(this) {
+            Text = "更新凭据", Font = Theme.Face(this,9f), BackColor = Theme.Window, ForeColor = Theme.Ink,
             AutoScaleMode = AutoScaleMode.None, FormBorderStyle = FormBorderStyle.FixedDialog, KeyPreview = true,
             StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false
         }) {
@@ -233,7 +243,7 @@ internal sealed class UpdatePage : Panel
             label.SetBounds(pad, px(16), w, px(40));
             var input = new TextBox {
                 UseSystemPasswordChar = true, MaxLength = 1024, AccessibleName = "GitHub 只读令牌", BorderStyle = BorderStyle.FixedSingle,
-                BackColor = Theme.Surface, ForeColor = Theme.Ink, Font = Theme.Face(10f)
+                BackColor = Theme.Surface, ForeColor = Theme.Ink, Font = Theme.Face(this,10f)
             };
             input.SetBounds(pad, px(64), w, px(30));
             var hint = new Caption { Text = "令牌由 Windows 加密保存在当前用户账户中。", Role = Tone.Muted, Pt = 8.5f };

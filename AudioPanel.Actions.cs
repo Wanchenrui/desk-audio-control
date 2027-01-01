@@ -2,77 +2,74 @@ using System;
 using System.Drawing;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 // Commands: routing, mute, hot key actions, the native effects page, balance and restore.
 internal sealed partial class AudioPanel
 {
-    void Cycle()
+    readonly bool[] writingMute=new bool[2];
+    // A labelled button sets the state shown on the button. Only an
+    // explicit toggle (microphone hotkey or tray menu) inverts a fresh read.
+    async Task ApplyMute(AudioItem port,bool? desired,bool requireDefault)
     {
-        if (!hasSnapshot) { cycleOnReady = true; bus.Publish(ScanReason.Refresh); return; }
-        defaultOut = audio.Default(0,1);
-        var options = OutputCycle();
-        if (options.Count == 0) throw new InvalidOperationException("当前没有可切换的日常播放设备。");
-        var current = groups.FirstOrDefault(g => ContainsId(g.Outputs, defaultOut));
-        int idx = current == null ? -1 : options.FindIndex(p => ContainsId(current.Outputs, p.Id));
-        SetDefault(options[(idx + 1) % options.Count]);
-    }
-    void SetDefault(AudioItem p)
-    {
-        if (p == null) return;
-        string previous=defaultOut;
-        if (p.Flow==0) {
-            var before=audio.Outputs();
-            previous=before[1];
-            string owner=Guid.NewGuid().ToString("N");
-            var guard=audio.RouteGuard(before);
-            VolumeChange change=tuneEnabled && !guard.Blocked && guard.Code!="virtual_monitor" ? PrepareLanding(p.Id,before[1],owner,true) : null;
-            if (change==null && !CheckUnattenuated(p.Id,before,guard.Reason,true)) {
-                Notify("已取消切换，设备和音量保持不变"); return;
+        int flow=port==null ? 1 : port.Flow;
+        if (closing || IsDisposed || writingMute[flow]) return;
+        writingMute[flow]=true;
+        quietUntil=clock.ElapsedMilliseconds+30000;
+        levelRevision[flow]++;
+        mute[flow].Enabled=false;
+        if (quick!=null && !quick.IsDisposed) quick.HoldMute(flow);
+        if (tuneId!=null && (tuneTab==1 ? 1 : 0)==flow) { tuneSerial++; tuneMute.Enabled=false; }
+        if (port!=null && ramp!=null && Same(port.Id,ramp.Endpoint)) StopLanding();
+        try {
+            bool applied=await Task.Run(()=>{
+                string id=port==null ? audio.Default(1,1) : port.Id;
+                if (String.IsNullOrEmpty(id)) throw new InvalidOperationException("未找到默认麦克风。");
+                bool current=audio.Muted(id);
+                bool wanted=desired ?? !current;
+                if (requireDefault && !Same(audio.Default(flow,1),id))
+                    throw new InvalidOperationException("默认设备已变，未更改静音状态。");
+                if (current!=wanted) {
+                    audio.SetMuted(id,wanted);
+                    if (audio.Muted(id)!=wanted) throw new InvalidOperationException("设备未应用静音设置。");
+                }
+                if (requireDefault && !Same(audio.Default(flow,1),id))
+                    throw new InvalidOperationException("默认设备刚刚更换，请核对新设备的静音状态。");
+                return wanted;
+            });
+            if (!closing && !IsDisposed) Notify((port==null ? "默认麦克风" : EndpointView.Name(port))+
+                (applied ? " 已静音。" : " 已取消静音。"));
+        } finally {
+            writingMute[flow]=false;
+            if (!closing && !IsDisposed) {
+                levelRevision[flow]++;
+                RefreshLevels();
+                if (tuneId!=null && (tuneTab==1 ? 1 : 0)==flow) { tuneSerial++; ReadTuneLevel(); }
             }
-            try {
-                audio.RouteOutputs(Three(p.Id),before);
-            } catch { AbortLanding(change,before); throw; }
-            BeginFade(change);
-        } else audio.RouteInputs(Three(p.Id),audio.Inputs());
-        actionRevision++;
-        quietUntil = clock.ElapsedMilliseconds + 30000;
-        if (p.Flow == 0)
-        {
-            defaultOut = p.Id;
-            expectedOutputs = Three(p.Id);
-            try { RecordChoice("手动",p.Id,previous); } catch (Exception e) { Fail("切换成功，记录写入失败。 " + e.Message); }
         }
-        else { defaultIn = p.Id; expectedInputs = Three(p.Id); Activity("手动",p.Name,"用户选择默认输入","input"); }
-        pendingRoute = null;
-        ShowRoute(p.Name,p.Id,false);
     }
-    void Toggle(AudioItem p)
+    async void SetDefaultMute(AudioItem port,bool? desired)
     {
-        if (p == null) return;
-        bool b = !audio.Muted(p.Id);
-        quietUntil = clock.ElapsedMilliseconds + 30000;
-        audio.SetMuted(p.Id,b);
-        if (audio.Muted(p.Id)!=b) throw new InvalidOperationException("设备未应用静音设置");
-        Notify(p.Name + (b ? " 已静音" : " 已取消静音"));
+        try { await ApplyMute(port,desired,true); }
+        catch (Exception e) {
+            if (!closing && !IsDisposed) { Fail(e.Message); bus.Publish(ScanReason.Refresh); }
+        }
     }
-    void ToggleDefaultMic()
-    {
-        string id = audio.Default(1, 1);
-        if (id == null) throw new InvalidOperationException("未找到默认录音设备。");
-        Toggle(new AudioItem { Id = id, Flow = 1, Name = "默认话筒" });
-    }
+    void ToggleDefaultMic() { SetDefaultMute(null,null); }
 
     // Result messages show in the status line while the window is open, otherwise as a tray balloon.
     void Notify(string s)
     {
-        if (!Visible) { tray.ShowBalloonTip(1000, "桌面音频", s, ToolTipIcon.Info); return; }
-        SetStatus(s, Tone.Good); statusUntil = clock.ElapsedMilliseconds + 4000;
+        SetStatus(s,Tone.Good); statusUntil=clock.ElapsedMilliseconds+4000;
+        if (quick!=null && !quick.IsDisposed) quick.Note(s,Tone.Good);
+        else if (!PanelVisible) tray.ShowBalloonTip(1000,"桌面音频",s,ToolTipIcon.Info);
     }
     void Fail(string message)
     {
-        if (Visible) { SetStatus(message, Tone.Bad); statusUntil = clock.ElapsedMilliseconds + 8000; }
-        else tray.ShowBalloonTip(2000, "桌面音频", message, ToolTipIcon.Warning);
+        SetStatus(message,Tone.Bad); statusUntil=clock.ElapsedMilliseconds+8000;
+        if (quick!=null && !quick.IsDisposed) quick.Note(message,Tone.Bad);
+        else if (!PanelVisible) tray.ShowBalloonTip(2000,"桌面音频",message,ToolTipIcon.Warning);
     }
     void Act(Action fn, bool refresh = true)
     {
@@ -80,9 +77,9 @@ internal sealed partial class AudioPanel
         catch (Exception e) { Fail(e.Message); }
     }
 
-    void Enhancements()
+    void Enhancements(AudioItem p)
     {
-        var p = Chosen(0); if (p == null) return;
+        if (p == null) return;
         Rectangle area = Screen.FromHandle(Handle).WorkingArea;
         var thread = new Thread(() =>
         {
@@ -91,11 +88,11 @@ internal sealed partial class AudioPanel
         });
         thread.IsBackground = true; thread.SetApartmentState(ApartmentState.STA); thread.Start();
     }
-    void AdjustBalance()
+    void AdjustBalance(AudioItem p)
     {
-        var p = Chosen(0); if (p == null) return;
+        if (p == null) return;
         int old = AudioCore.Balance(p.Id);
-        using (var dialog = new BalanceDialog(p.Name, old))
+        using (var dialog = new BalanceDialog(p.Name, old,this))
             if (dialog.ShowDialog(this) == DialogResult.OK) { quietUntil = clock.ElapsedMilliseconds + 30000; AudioCore.SetBalance(p.Id, dialog.Value); }
     }
     void Restore()
@@ -110,23 +107,23 @@ internal sealed partial class AudioPanel
     {
         if (msg.Msg == 0x0312)
         {
-            if (msg.WParam.ToInt32() == 1) Act(Cycle);
-            if (msg.WParam.ToInt32() == 2) Act(ToggleDefaultMic);
+            if (msg.WParam.ToInt32() == 1) Cycle();
+            if (msg.WParam.ToInt32() == 2) ToggleDefaultMic();
             if (msg.WParam.ToInt32() == 3) Act(() => UndoRoute("热键"));
         }
         base.WndProc(ref msg);
     }
 }
 
-internal sealed class BalanceDialog : Form
+internal sealed class BalanceDialog : DpiWindow
 {
     readonly FlatSlider slider = new FlatSlider();
     readonly Caption reading = new Caption();
     public int Value { get { return slider.Value; } }
 
-    public BalanceDialog(string device, int current)
+    public BalanceDialog(string device, int current,Control owner) : base(owner)
     {
-        Text = device + " · 左右平衡"; Font = Theme.Face(9f); BackColor = Theme.Window; ForeColor = Theme.Ink;
+        Text = device + " · 左右平衡"; Font = Theme.Face(this,9f); BackColor = Theme.Window; ForeColor = Theme.Ink;
         AutoScaleMode = AutoScaleMode.None; FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
         float k = Theme.K(this);

@@ -7,6 +7,7 @@ internal class PanelAudio
 {
     internal Action OutputWritesComplete { get; set; }
     readonly AudioDiscovery.Cache discovery=new AudioDiscovery.Cache();
+    public virtual List<AudioItem> Inactive(int flow,Action incomplete) { return AudioCore.ReadInactive(flow,incomplete); }
     public virtual List<SmartGroup> Scan() { return discovery.Read(null); }
     public virtual List<SmartGroup> ScanChanged(string[] changed) { return discovery.Read(changed); }
     public virtual string Default(int flow,int role) { return AudioCore.Default(flow,role); }
@@ -26,6 +27,7 @@ internal class PanelAudio
     public virtual void SetLevel(string id,int value) { AudioCore.SetVolume(id,value); }
     public virtual bool Muted(string id) { return AudioCore.Muted(id); }
     public virtual void SetMuted(string id,bool value) { AudioCore.SetMute(id,value); }
+    public virtual float Meter(AudioCore.PeakMeter meter,string id) { return meter.Read(id); }
     public virtual float Peak(string id) { return AudioCore.Peak(id); }
     public virtual string TuningGuard()
     {
@@ -36,10 +38,21 @@ internal class PanelAudio
         return SwitchGuard.Evaluate(SceneContext.ReadLive(()=>roles,false,virtualInputs));
     }
 
+    static void ValidatePair(string[] outputs,string[] before,string[] inputs,string[] beforeInputs)
+    {
+        RouteTransaction.Validate(outputs);
+        RouteTransaction.Validate(before);
+        // A missing expected snapshot would otherwise turn undo into an
+        // unconditional microphone write. Reject it before touching either flow.
+        if (inputs == null && beforeInputs == null) return;
+        RouteTransaction.Validate(inputs);
+        RouteTransaction.Validate(beforeInputs);
+    }
     public void RoutePair(string[] outputs,string[] before,string[] inputs,string[] beforeInputs)
     {
+        ValidatePair(outputs,before,inputs,beforeInputs);
         if (!Outputs().SequenceEqual(before,StringComparer.OrdinalIgnoreCase))
-            throw new InvalidOperationException("默认输出已经变化");
+            throw new InvalidOperationException("默认输出已变化，已保留当前选择。");
         if (inputs == null) { RouteOutputs(outputs,before); return; }
         RouteInputs(inputs,beforeInputs);
         bool routed=false;
@@ -47,7 +60,9 @@ internal class PanelAudio
             RouteOutputs(outputs,before);
             routed=true;
             if (!Inputs().SequenceEqual(inputs,StringComparer.OrdinalIgnoreCase))
-                throw new InvalidOperationException("切换时话筒角色已被其他程序修改");
+                throw new InvalidOperationException("切换时，默认输入发生了变化。");
+            if (!Outputs().SequenceEqual(outputs,StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException("切换时，默认输出发生了变化。");
         }
         catch (Exception failure)
         {
@@ -58,7 +73,7 @@ internal class PanelAudio
             }
             try { RestoreOwned(Inputs(),inputs,beforeInputs,RouteInputs); }
             catch (Exception rollback) { failures.Add(rollback); }
-            if (failures.Count>1) throw new InvalidOperationException("配对切换失败，部分角色未能恢复",new AggregateException(failures));
+            if (failures.Count>1) throw new InvalidOperationException("未能还原全部输入和输出，请核对 Windows 声音设置。",new AggregateException(failures));
             throw;
         }
     }
@@ -70,13 +85,14 @@ internal class PanelAudio
 
     public void Restore(DecisionRecord action)
     {
-        var applied = new[] { action.Target,action.Target,action.Target };
+        var applied = action.After ?? new[] { action.Target,action.Target,action.Target };
         if (action.Result != "prepared")
         {
             RoutePair(action.Before,applied,action.InputBefore,action.InputAfter);
             return;
         }
         // After interruption the capture half, or only some output roles, may have committed.
+        ValidatePair(action.Before,applied,action.InputBefore,action.InputAfter);
         var outputs = Outputs();
         var inputs = action.InputBefore == null ? null : Inputs();
         CheckInterrupted(outputs,action.Before,applied);
@@ -87,6 +103,6 @@ internal class PanelAudio
     {
         for (int i = 0; i < current.Length; i++)
             if (!RouteTransaction.Equal(current[i],before[i]) && !RouteTransaction.Equal(current[i],applied[i]))
-                throw new InvalidOperationException("默认角色已变化，已保留当前选择");
+                throw new InvalidOperationException("默认设备已变化，已保留当前选择。");
     }
 }

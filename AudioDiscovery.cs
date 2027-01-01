@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -73,6 +72,34 @@ public static class AudioDiscovery
         return Props + (item.Flow == 0 ? @"Render\" : @"Capture\") + id.ToString("B") + @"\Properties";
     }
 
+    internal static string CombineName(string port,string adapter)
+    {
+        if (!String.IsNullOrEmpty(port)) port=port.Trim();
+        if (!String.IsNullOrEmpty(adapter)) adapter=adapter.Trim();
+        if (String.IsNullOrEmpty(port)) return String.IsNullOrEmpty(adapter) ? null : adapter;
+        return String.IsNullOrEmpty(adapter) || Compare.Equals(port,adapter) ? port : port+" ("+adapter+")";
+    }
+
+    // The property store can lose access to a removed adapter. Consult the
+    // cached label only for a specific ID just returned by MMDevice.
+    internal static string StoredName(AudioItem item)
+    {
+        string path=PropPath(item);
+        if (path==null) return null;
+        try {
+            using (var props=Registry.LocalMachine.OpenSubKey(path)) {
+                if (props==null) return null;
+                string label=Value(props,"{a45c254e-df1c-4efd-8020-67d146a850e0},14");
+                if (!String.IsNullOrWhiteSpace(label)) return label.Trim();
+                return CombineName(Value(props,"{a45c254e-df1c-4efd-8020-67d146a850e0},2"),
+                    Value(props,"{b3f8fa53-0004-438e-9003-51a46e139bfc},6"));
+            }
+        } catch(Exception error) {
+            if (!AudioCore.DeviceReadError(error)) throw;
+            return null;
+        }
+    }
+
     private static int ReadForm(RegistryKey props)
     {
         object value = props == null ? null : props.GetValue("{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0");
@@ -99,6 +126,12 @@ public static class AudioDiscovery
                 fallback = Value(props, "{b3f8fa53-0004-438e-9003-51a46e139bfc},2");
                 if (String.IsNullOrWhiteSpace(row.Adapter))
                     row.Adapter = Value(props, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
+                if (String.IsNullOrWhiteSpace(item.Name) || Compare.Equals(item.Name,item.Id))
+                {
+                    string port = Value(props, "{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+                    if (!String.IsNullOrWhiteSpace(port))
+                        item.Name = String.IsNullOrWhiteSpace(row.Adapter) ? port : port+" ("+row.Adapter+")";
+                }
             }
         }
         row.Parent = ParentId(@"SWD\MMDEVAPI\" + item.Id);
@@ -133,7 +166,8 @@ public static class AudioDiscovery
                     row.UsbDevice = current;
                     using (var usb = Registry.LocalMachine.OpenSubKey(EnumPath + current))
                     {
-                        int capabilities = usb == null ? 0 : Convert.ToInt32(usb.GetValue("Capabilities", 0), CultureInfo.InvariantCulture);
+                        object raw = usb == null ? null : usb.GetValue("Capabilities", 0);
+                        int capabilities = raw is int ? (int)raw : 0;
                         // CM_DEVCAP_UNIQUEID distinguishes a bus-supplied serial from a generated port path.
                         if ((capabilities & 0x10) != 0) row.Serial = parts[2];
                         if (row.Container == null) row.Container = ValidContainer(Value(usb,"ContainerID"));
@@ -274,17 +308,102 @@ public static class AudioDiscovery
         return new Cache().Read(null);
     }
 
+    // The marker travels with this specific snapshot, even if a second scan runs
+    // before the UI consumes it. Never infer reliability from a global status flag.
+    sealed class PartialInventory : List<SmartGroup>
+    {
+        internal PartialInventory(IEnumerable<SmartGroup> items) : base(items) { }
+    }
+    internal static bool IsPartial(IList<SmartGroup> groups) { return groups is PartialInventory; }
+
     internal sealed class Cache
     {
         readonly object sync=new object();
+        readonly Func<int,Action,List<AudioItem>> enumerate;
+        readonly Func<string,Action,AudioItem> read;
+        readonly Func<AudioItem,Evidence> describe;
+        readonly bool live;
         Dictionary<string,Evidence> rows;
+        bool incomplete;
+
+        internal Cache() : this(AudioCore.ReadInventory, AudioCore.ReadActive, Describe) { live=true; }
+        internal Cache(Func<int,Action,List<AudioItem>> enumerate, Func<string,Action,AudioItem> read,
+            Func<AudioItem,Evidence> describe)
+        {
+            this.enumerate=enumerate;
+            this.read=read;
+            this.describe=describe;
+        }
+
+        Evidence Inspect(AudioItem item,Action warn)
+        {
+            Evidence result, old;
+            if (rows==null || !rows.TryGetValue(item.Id,out old)) old=null;
+            try { result=describe(item); }
+            catch (Exception error)
+            {
+                if (!AudioCore.DeviceReadError(error) && !(error is DllNotFoundException) &&
+                    !(error is EntryPointNotFoundException)) throw;
+                warn();
+                // Windows has already confirmed the ID and state. The optional
+                // registry/topology data must not hide this or any later endpoint.
+                result=old==null ? new Evidence { Adapter=item.Bus, Form=-1 } : old.Snapshot();
+                result.Item=item;
+                result.Sensed=null;
+            }
+            if (String.IsNullOrWhiteSpace(item.Name) || Compare.Equals(item.Name,item.Id))
+                item.Name=old!=null ? old.Item.Name : !String.IsNullOrWhiteSpace(result.Adapter) ? result.Adapter :
+                    item.Flow==0 ? "未命名的输出设备" : "未命名的输入设备";
+            return result;
+        }
+
+        Dictionary<string,Evidence> Full(out bool partial)
+        {
+            var next=new Dictionary<string,Evidence>(Compare);
+            partial=false;
+            for (int flow=0; flow<2; flow++)
+            {
+                bool failed=false;
+                Action warn=()=>failed=true;
+                List<AudioItem> items;
+                try { items=enumerate(flow,warn); }
+                catch (Exception error)
+                {
+                    if (!AudioCore.DeviceReadError(error)) throw;
+                    failed=true;
+                    items=new List<AudioItem>();
+                }
+                foreach (var item in items)
+                {
+                    if (String.IsNullOrWhiteSpace(item.Id) || next.ContainsKey(item.Id)) { failed=true; continue; }
+                    next.Add(item.Id,Inspect(item,warn));
+                }
+                // If part of a collection failed, recover known ports independently.
+                // A cached ID alone is never evidence of an active endpoint.
+                if (failed && rows!=null)
+                    foreach (var old in rows.Values.Where(r=>r.Item.Flow==flow && !next.ContainsKey(r.Item.Id)))
+                    {
+                        try
+                        {
+                            var item=read(old.Item.Id,warn);
+                            if (item!=null && item.Flow==flow && Compare.Equals(item.Id,old.Item.Id))
+                                next.Add(item.Id,Inspect(item,warn));
+                        }
+                        catch (Exception error) { if (!AudioCore.DeviceReadError(error)) throw; }
+                    }
+                partial|=failed;
+            }
+            return next;
+        }
+
         public List<SmartGroup> Read(string[] changed)
         {
             lock (sync) {
                 Dictionary<string,Evidence> next;
-                if (changed==null || rows==null) {
-                    var devices=AudioCore.List(0); devices.AddRange(AudioCore.List(1));
-                    next=devices.Select(Describe).ToDictionary(r=>r.Item.Id,Compare);
+                bool partial=false;
+                if (changed==null || rows==null || incomplete ||
+                    changed.Any(id=>String.IsNullOrWhiteSpace(id) || !rows.ContainsKey(id))) {
+                    next=Full(out partial);
                 } else {
                     next=new Dictionary<string,Evidence>(rows,Compare);
                     var affected=new HashSet<string>(changed,Compare);
@@ -295,17 +414,28 @@ public static class AudioDiscovery
                         foreach (var sibling in rows.Values.Where(r=>Compare.Equals(Physical(r),Physical(old))))
                             affected.Add(sibling.Item.Id);
                     }
-                    foreach (string id in affected) {
-                        var item=AudioCore.ReadActive(id);
-                        if (item==null) next.Remove(id); else next[id]=Describe(item);
+                    Action warn=()=>partial=true;
+                    try {
+                        foreach (string id in affected) {
+                            var item=read(id,warn);
+                            // A profile change may replace an ID while announcing only
+                            // the old endpoint. Resolve the whole inventory immediately.
+                            if (item==null) { partial=true; break; }
+                            next[id]=Inspect(item,warn);
+                        }
                     }
+                    catch (Exception error) { if (!AudioCore.DeviceReadError(error)) throw; partial=true; }
+                    if (partial) next=Full(out partial);
                 }
-                var groups=GroupLive(next.Values.Select(r=>r.Snapshot()));
-                rows=next; return groups;
+                var snapshot=next.Values.Select(r=>r.Snapshot());
+                var groups=live ? GroupLive(snapshot,partial) : GroupRows(snapshot);
+                rows=next;
+                incomplete=partial;
+                return partial ? new PartialInventory(groups) : groups;
             }
         }
     }
-    static List<SmartGroup> GroupLive(IEnumerable<Evidence> evidence)
+    static List<SmartGroup> GroupLive(IEnumerable<Evidence> evidence,bool partial)
     {
         lock (LiveCollisions)
         {
@@ -317,6 +447,7 @@ public static class AudioDiscovery
                 historyLoaded = true;
             }
             var known = new HashSet<string>(LiveCollisions, Compare);
+            if (partial) return GroupRowsCore(evidence, known);
             var groups = GroupRowsCore(evidence, LiveCollisions);
             if (known.Count != LiveCollisions.Count)
                 WithHistory(delegate {

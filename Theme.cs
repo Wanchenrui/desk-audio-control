@@ -12,6 +12,10 @@ internal static class Theme
 {
     public static bool Dark;
     public static Color Window, Surface, SurfaceHi, Border, Ink, Muted, Accent, AccentSoft, OnAccent, Good, Warn, Bad, Track;
+    // Enamel faceplate and illuminated index. The fader stays the same
+    // physical colour in light and dark mode.
+    public static readonly Color Deck=C(40,42,41), DeckInk=C(249,248,241), DeckLabel=C(201,203,194),
+        DeckRule=C(77,80,76), Signal=C(255,119,70), Slot=C(102,105,100);
     public static event EventHandler Changed;
     static readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
 
@@ -35,41 +39,60 @@ internal static class Theme
     {
         Dark = dark;
         if (dark) {
-            Window = C(21,26,29); Surface = C(32,38,42); SurfaceHi = C(44,51,56); Border = C(58,67,73);
-            Ink = C(236,242,245); Muted = C(150,165,174); Accent = C(48,200,182); AccentSoft = C(22,62,60); OnAccent = C(5,32,30);
-            Good = C(70,200,120); Warn = C(240,180,50); Bad = C(240,104,104); Track = C(66,76,82);
+            Window = C(28,30,29); Surface = C(35,37,36); SurfaceHi = C(49,52,50); Border = C(65,69,66);
+            Ink = C(242,241,233); Muted = C(179,184,176); Accent = C(255,148,106); AccentSoft = C(64,46,37); OnAccent = C(39,25,17);
+            Good = C(144,211,171); Warn = C(248,192,100); Bad = C(255,142,126); Track = C(83,87,81);
         } else {
-            Window = C(243,246,247); Surface = C(255,255,255); SurfaceHi = C(237,242,243); Border = C(220,228,230);
-            Ink = C(24,41,51); Muted = C(79,100,112); Accent = C(0,110,102); AccentSoft = C(221,243,240); OnAccent = C(255,255,255);
-            Good = C(13,119,74); Warn = C(149,87,5); Bad = C(182,48,48); Track = C(211,222,225);
+            Window = C(246,246,241); Surface = C(253,253,249); SurfaceHi = C(235,236,230); Border = C(218,220,211);
+            Ink = C(34,37,34); Muted = C(94,100,93); Accent = C(179,61,23); AccentSoft = C(250,233,220); OnAccent = C(255,255,253);
+            Good = C(38,107,73); Warn = C(142,82,12); Bad = C(169,47,31); Track = C(201,204,196);
         }
     }
 
-    static Font Cached(string name, float size, FontStyle style)
+    static Font Cached(string name, float size, FontStyle style,float scale)
     {
-        string key = name + "|" + size + "|" + (int)style;
+        float px=(float)Math.Round(size*(96f/72f)*scale);
+        string key = name + "|" + px + "|" + (int)style;
         lock (fonts) {
             Font f;
-            if (!fonts.TryGetValue(key, out f)) { f = new Font(name, size, style, GraphicsUnit.Point); fonts[key] = f; }
+            if (!fonts.TryGetValue(key, out f)) {
+                f = new Font(name, px, style, GraphicsUnit.Pixel);
+                if (f.Name=="Microsoft Sans Serif" && f.Name!=name) {
+                    f.Dispose();
+                    f=new Font(name.StartsWith("Bahnschrift") ? "Segoe UI" : "Microsoft YaHei UI",px,
+                        name.EndsWith("Medium") ? FontStyle.Bold : style,GraphicsUnit.Pixel);
+                }
+                fonts[key] = f;
+            }
             return f;
         }
     }
-    public static Font Face(float size, FontStyle style = FontStyle.Regular) { return Cached("Microsoft YaHei UI", size, style); }
-    public static Font Icons(float size) { return Cached("Segoe MDL2 Assets", size, FontStyle.Regular); }
+    public static Font Face(Control c,float size,FontStyle style=FontStyle.Regular)
+    {
+        return Cached(style==FontStyle.Bold ? "Noto Sans SC Medium" : "Noto Sans SC",size,FontStyle.Regular,K(c));
+    }
+    public static Font MenuFont(Control anchor)
+    {
+        return Cached("Noto Sans SC",9.5f,FontStyle.Regular,anchor==null ? DpiWindow.ScaleAt(Screen.FromPoint(Cursor.Position)) : K(anchor));
+    }
+    public static Font Number(Control c,float size) { return Cached("Bahnschrift SemiBold",size,FontStyle.Regular,K(c)); }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetDpiForSystem();
-    static float scale;
-    // The manifest makes the process system DPI aware, so a single scale applies to every window.
-    static float Scale()
+    internal static float PreviewScale { get; set; }
+    internal static readonly float SystemScale=DefaultScale();
+    static float DefaultScale()
     {
-        if (scale > 0f) return scale;
-        float dpi = 96f;
-        try { dpi = GetDpiForSystem(); }
-        catch (EntryPointNotFoundException) { using (var g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX; }
-        scale = Math.Max(1f, dpi / 96f);
-        return scale;
+        float dpi=96f;
+        try { dpi=GetDpiForSystem(); }
+        catch (EntryPointNotFoundException) { using (var g=Graphics.FromHwnd(IntPtr.Zero)) dpi=g.DpiX; }
+        return Math.Max(1f,dpi/96f);
     }
-    public static float K(Control c) { return Scale(); }
+    public static float K(Control c)
+    {
+        if (PreviewScale>0) return PreviewScale;
+        var window=c==null ? null : c as DpiWindow ?? c.FindForm() as DpiWindow;
+        return window!=null && window.UiScale>0 ? window.UiScale : SystemScale;
+    }
     public static int Px(Control c, float v) { return (int)Math.Round(v * K(c)); }
     public static Color Pick(Tone t)
     {
@@ -133,6 +156,8 @@ internal static class Theme
     }
     public static void Draw(Graphics g, string s, Font f, Rectangle r, Color c, TextFormatFlags flags, bool middle = true)
     {
+        if (r.Width<=0 || r.Height<=0) return;
+        if ((flags & TextFormatFlags.WordBreak)==0) flags|=TextFormatFlags.SingleLine;
         TextRenderer.DrawText(g, s ?? "", f, r, c, flags | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | (middle ? TextFormatFlags.VerticalCenter : TextFormatFlags.Top));
     }
     public static int MeasureWrapped(string s, Font f, int width)

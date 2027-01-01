@@ -3,12 +3,13 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-internal sealed class RouteOverlay : Form
+internal sealed class RouteOverlay : DpiWindow
 {
     readonly Timer timeout = new Timer { Interval = 1200 };
     readonly string label;
     readonly int volume;
     readonly bool hasAction;
+    readonly int flow;
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
@@ -30,15 +31,16 @@ internal sealed class RouteOverlay : Form
         return r.Left <= screen.Left && r.Right >= screen.Right && r.Top <= screen.Top && r.Bottom >= screen.Bottom;
     }
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder text,int size);
-    public RouteOverlay(string device,int level,Action action,string actionLabel = "撤销")
+    public RouteOverlay(string device,int level,Action action,string actionLabel = "撤销",int flow=0)
+        : base(Screen.FromHandle(GetForegroundWindow()))
     {
-        label = device; volume = level; hasAction = action != null;
+        this.flow=flow; label = device; volume = level; hasAction = action != null;
         if (hasAction) timeout.Interval=actionLabel=="执行" ? 8000 : 5000;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true; BackColor = Theme.Surface; AccessibleName = "音频设备切换 · " + device;
         ClientSize = new Size(P(hasAction ? 352 : 282),P(70));
-        using (var shape = Theme.Round(ClientRectangle,P(28))) Region = new Region(shape);
+        using (var shape = Theme.Round(ClientRectangle,P(6))) Region = new Region(shape);
         if (hasAction)
         {
             var button = new PillButton { Text = actionLabel, AccessibleName = actionLabel + "切换", Kind = ButtonLook.Soft };
@@ -62,8 +64,8 @@ internal sealed class RouteOverlay : Form
         base.OnPaint(e);
         int x = P(56), w = Width - x - P(hasAction ? 94 : 24);
         Theme.Quality(e.Graphics);
-        Theme.Draw(e.Graphics,"",Theme.Icons(16),new Rectangle(P(14),0,P(32),Height),Theme.Accent,TextFormatFlags.HorizontalCenter);
-        Theme.Draw(e.Graphics,label,Theme.Face(10,FontStyle.Bold),new Rectangle(x,P(10),w,P(30)),Theme.Ink,TextFormatFlags.Left);
+        AudioMark.Draw(e.Graphics,flow==0 ? Mark.Speaker : Mark.Mic,new Rectangle(P(16),(Height-P(25))/2,P(25),P(25)),Theme.Accent);
+        Theme.Draw(e.Graphics,label,Theme.Face(this,10,FontStyle.Bold),new Rectangle(x,P(10),w,P(30)),Theme.Ink,TextFormatFlags.Left);
         if (volume >= 0)
         {
             var track = new RectangleF(x,P(45),w,P(5));

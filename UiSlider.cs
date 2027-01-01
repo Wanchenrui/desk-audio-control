@@ -8,7 +8,8 @@ internal sealed class FlatSlider : UiControl
     int val;
     bool drag;
     public int Minimum = 0, Maximum = 100;
-    public bool FromCenter;
+    public bool FromCenter, Fader;
+    public event EventHandler DragEnded;
     public event EventHandler ValueChanged;
     public bool Dragging { get { return drag; } }
     public int Value { get { return val; } }
@@ -49,15 +50,26 @@ internal sealed class FlatSlider : UiControl
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
-        drag = true; Change(FromX(e.X), true); Invalidate();
+        Focus(); drag = true; Capture=true; Change(FromX(e.X), true); Invalidate();
     }
     protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (drag) Change(FromX(e.X), true); }
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
-        if (drag && !Capture) { drag=false; Invalidate(); }
+        if (drag && !Capture) EndDrag(true);
         base.OnMouseCaptureChanged(e);
     }
-    protected override void OnMouseUp(MouseEventArgs e) { drag = false; Invalidate(); base.OnMouseUp(e); }
+    void EndDrag(bool commit)
+    {
+        if (!drag) return;
+        drag=false; Capture=false; Invalidate();
+        var ended=DragEnded; if (commit && ended!=null) ended(this,EventArgs.Empty);
+    }
+    public void CancelDrag() { EndDrag(false); }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (drag && e.Button==MouseButtons.Left) { Change(FromX(e.X),true); EndDrag(true); }
+        base.OnMouseUp(e);
+    }
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         if (!Focused) { base.OnMouseWheel(e); return; }
@@ -81,43 +93,71 @@ internal sealed class FlatSlider : UiControl
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; Theme.Quality(g); float k = Theme.K(this);
-        float pad = 10f * k, cy = Height / 2f, th = 6f * k, span = Width - 2f * pad;
+        float pad = 10f * k, cy = Height / 2f, th = 4f * k, span = Width - 2f * pad;
+        if (span<1f) return;
         float frac = Maximum == Minimum ? 0f : (val - Minimum) / (float)(Maximum - Minimum);
-        Color tint = Enabled ? Theme.Accent : Theme.Mix(Theme.Accent, Theme.Surface, 0.65f);
-        Theme.Fill(g, new RectangleF(pad, cy - th / 2f, span, th), th / 2f, Theme.Track);
-        float from = FromCenter ? 0.5f : 0f, lo = Math.Min(from, frac), hi = Math.Max(from, frac);
-        if (hi > lo) Theme.Fill(g, new RectangleF(pad + span * lo, cy - th / 2f, span * (hi - lo), th), th / 2f, tint);
-        float d = (drag ? 18f : (Hot ? 17f : 15f)) * k, x = pad + span * frac;
-        using (var b = new SolidBrush(Theme.Surface)) g.FillEllipse(b, x - d / 2f, cy - d / 2f, d, d);
-        using (var pen = new Pen(tint, 2f * k)) g.DrawEllipse(pen, x - d / 2f + k, cy - d / 2f + k, d - 2f * k, d - 2f * k);
-        if (Ringed) Theme.Ring(g, new RectangleF(0, 0, Width, Height), 8f * k, k);
+        Color tint=Enabled ? (Fader ? Theme.Signal : Theme.Accent) : (Fader ? Theme.Slot : Theme.Track);
+        float x=pad+span*frac;
+        if (Fader) {
+            // The marks show position, not instantaneous signal level.
+            cy-=2*k;
+            using (var minor=new Pen(Theme.Slot,1))
+            using (var major=new Pen(Theme.DeckLabel,1)) {
+                g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.None;
+                for (int i=0;i<=40;i++) {
+                    float dx=(float)Math.Round(pad+span*i/40);
+                    bool longTick=i%10==0;
+                    g.DrawLine(longTick ? major : minor,dx,cy+8*k,dx,cy+(longTick ? 14 : 11)*k);
+                }
+                Theme.Quality(g);
+            }
+        }
+        Theme.Fill(g,new RectangleF(pad,cy-th/2,span,th),1.5f*k,Fader ? Theme.Slot : Theme.Track);
+        float from=FromCenter ? .5f : 0f,lo=Math.Min(from,frac),hi=Math.Max(from,frac);
+        if (hi>lo) Theme.Fill(g,new RectangleF(pad+span*lo,cy-th/2,span*(hi-lo),th),1.5f*k,tint);
+        float w=(Fader ? (drag ? 18 : 15) : 10)*k,h=(Fader ? (Hot || drag ? 24 : 22) : 17)*k;
+        var grip=new RectangleF(x-w/2,cy-h/2,w,h);
+        if (Fader && Enabled) {
+            Theme.Outline(g,grip,2*k,Theme.Deck,2*k);
+            Theme.Fill(g,grip,2*k,Hot || drag ? Color.White : Theme.DeckInk);
+            using (var tick=new Pen(Theme.Deck,1.65f*k))
+                g.DrawLine(tick,x,cy-h/2+3*k,x,cy+h/2-3*k);
+        } else Theme.Fill(g,grip,2*k,tint);
+        if (Ringed) Theme.Ring(g,ClientRectangle,3*k,k);
     }
 }
 
-// Segmented peak meter. Feed a 0..1 level on every refresh; it smooths decay and holds the peak cell.
+// A quiet input produces a quiet meter. No synthetic animation.
 internal sealed class LevelMeter : UiControl
 {
-    float level, hold;
-    public int Cells = 28;
-    public LevelMeter() { SetStyle(ControlStyles.Selectable, false); TabStop = false; }
-    public void Feed(float v)
+    float level,hold;
+    public LevelMeter() { SetStyle(ControlStyles.Selectable,false); TabStop=false; }
+    public void Reset() { level=hold=0; Invalidate(); }
+    public void Feed(float sample)
     {
-        v = Math.Max(0f, Math.Min(1f, v));
-        level = v > level ? v : level - (level - v) * 0.3f;
-        hold = v >= hold ? v : Math.Max(v, hold - 0.03f);
-        Invalidate();
+        float v=Math.Max(0,Math.Min(1,sample));
+        float next=v>level ? v : level-(level-v)*.32f;
+        if (next<.005f) next=0;
+        float peak=v>=hold ? v : Math.Max(v,hold-.027f);
+        bool changed=(int)(next*Width)!=(int)(level*Width) || (int)(peak*Width)!=(int)(hold*Width);
+        level=next; hold=peak;
+        if (changed) Invalidate();
     }
     protected override void OnPaint(PaintEventArgs e)
     {
-        var g = e.Graphics; Theme.Quality(g); float k = Theme.K(this);
-        int n = Cells;
-        float gap = 2f * k, cw = (Width - gap * (n - 1)) / n, h = Math.Min(Height, 8f * k), y = (Height - h) / 2f;
-        int top = Math.Min(n - 1, (int)(hold * n));
-        for (int i = 0; i < n; i++)
-        {
-            float pos = (i + 0.5f) / n;
-            bool lit = Enabled && pos <= level, peak = Enabled && hold > 0.03f && i == top;
-            Theme.Fill(g, new RectangleF(i * (cw + gap), y, cw, h), 1.5f * k, lit || peak ? Theme.Meter(pos) : Theme.Track);
+        float k=Theme.K(this);
+        int n=Math.Max(1,(int)(Width/(4*k)));
+        var g=e.Graphics;
+        using(var off=new SolidBrush(Theme.DeckRule))
+        using(var active=new SolidBrush(Theme.DeckLabel))
+        using(var high=new SolidBrush(Theme.Signal)) {
+            int peak=(int)(hold*(n-1));
+            int h=(int)Math.Round(k*7);
+            for(int i=0;i<n;i++) {
+                int a=i*Width/n,b=(i+1)*Width/n;
+                bool lit=i<level*n || (i==peak && hold>.01f);
+                g.FillRectangle(!lit ? off : i>=n*.82f ? high : active,a,(Height-h)/2,Math.Max(1,b-a-(int)Math.Round(k)),h);
+            }
         }
     }
 }

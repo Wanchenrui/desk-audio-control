@@ -56,6 +56,14 @@ internal sealed class VolumeChange
     public int Original { get; set; }
     public int Last { get; set; }
     public int Next { get; set; }
+
+    // Runtime-only. An interrupted session can still be undone, but a restart
+    // must never resume raising an endpoint's volume on its own.
+    internal LevelPlan Plan { get; set; }
+    internal bool Headphones { get; set; }
+    internal bool Confirmed { get; set; }
+    internal long ResumeUntil { get; set; }
+    internal VolumeChange Previous { get; set; }
 }
 
 // Save intent before changing hardware. A restarted instance accepts only the last observed
@@ -114,17 +122,24 @@ internal sealed class VolumeTuning
         string data=store.Get("TuneUndo/"+id);
         if (data==null) return null;
         var tx=json.Deserialize<VolumeChange>(data);
-        if (tx==null || tx.Endpoint!=id || String.IsNullOrEmpty(tx.Owner) ||
+        if (tx==null || !String.Equals(tx.Endpoint,id,StringComparison.OrdinalIgnoreCase) || String.IsNullOrEmpty(tx.Owner) ||
             new[]{tx.Original,tx.Last,tx.Next}.Any(v=>v<0 || v>100)) throw new InvalidOperationException("音量还原记录无效");
         return tx;
     }
     void Save(VolumeChange tx) { store.Put("TuneUndo/"+tx.Endpoint,json.Serialize(tx)); }
-    public VolumeChange Begin(string id,string owner,int start,int? expected=null)
+    public VolumeChange Begin(string id,string owner,int start,int? expected=null,VolumeChange previous=null)
     {
         return store.WithFreshValues(delegate {
             int original=read(id);
             if (expected.HasValue && original!=expected.Value) throw new InvalidOperationException("音量已被手动调整，请重新选择");
-            var tx=new VolumeChange { Endpoint=id,Owner=owner,Original=original,Last=original,Next=original };
+            if (previous!=null) {
+                var saved=Saved(id);
+                if (saved==null || saved.Owner!=previous.Owner || saved.Next!=original || saved.Original!=previous.Original ||
+                    previous.Next!=original || !String.Equals(previous.Endpoint,id,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("设备的音量设置已变化，请重新选择。");
+            }
+            var tx=new VolumeChange { Endpoint=id,Owner=owner,Original=previous==null ? original : previous.Original,
+                Last=original,Next=original,Previous=previous };
             Save(tx); WriteStep(tx,start); return tx;
         });
     }
@@ -150,24 +165,30 @@ internal sealed class VolumeTuning
         var saved=Saved(endpoint);
         return saved!=null && saved.Owner==owner;
     }
-    public bool Restore(string id,string owner)
+    public bool Restore(string id,string owner,VolumeChange previous=null)
     {
-        return store.WithFreshValues(()=>RestoreCurrent(id,owner));
+        return store.WithFreshValues(()=>RestoreCurrent(id,owner,previous));
     }
-    bool RestoreCurrent(string id,string owner)
+    bool RestoreCurrent(string id,string owner,VolumeChange previous)
     {
         var tx=Saved(id);
         if (tx==null || tx.Owner!=owner) return false;
+        // Aborting a return to a paused fade restores the immediately preceding
+        // checkpoint. Explicit undo still uses the first untouched volume.
+        if (previous!=null && (!String.Equals(previous.Endpoint,id,StringComparison.OrdinalIgnoreCase) ||
+            previous.Original!=tx.Original)) throw new InvalidOperationException("音量还原记录不匹配。");
+        int target=previous==null ? tx.Original : previous.Next;
         int current=read(id);
-        if (current!=tx.Last && current!=tx.Next && current!=tx.Original)
+        if (current!=tx.Last && current!=tx.Next && current!=target)
             throw new InvalidOperationException("音量已被手动调整，已保留当前设置");
-        if (current!=tx.Original) {
+        if (current!=target) {
             // Persist the restore itself as a pending write.
-            tx.Last=current; tx.Next=tx.Original; Save(tx);
-            write(id,tx.Original);
-            if (Math.Abs(read(id)-tx.Original)>1) throw new InvalidOperationException("设备未恢复原音量");
+            tx.Last=current; tx.Next=target; Save(tx);
+            write(id,target);
+            if (Math.Abs(read(id)-target)>1) throw new InvalidOperationException("设备未恢复原音量");
         }
-        store.Put("TuneUndo/"+id,null);
+        if (previous==null) store.Put("TuneUndo/"+id,null);
+        else Save(previous);
         return true;
     }
 }

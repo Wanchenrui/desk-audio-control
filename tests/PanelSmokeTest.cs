@@ -10,12 +10,19 @@ using System.Windows.Forms;
 
 internal sealed partial class AudioPanel
 {
-    internal sealed class ReplayAudio : PanelAudio
+    internal sealed class ReadOnlyAudio : PanelAudio
+    {
+        public override void SetLevel(string id,int value) { throw new Exception("Read-only volume"); }
+        public override void SetMuted(string id,bool value) { throw new Exception("Read-only mute"); }
+        public override void RouteOutputs(string[] target,string[] expected) { throw new Exception("Read-only output"); }
+        public override void RouteInputs(string[] target,string[] expected) { throw new Exception("Read-only input"); }
+    }
+    internal class ReplayAudio : PanelAudio
     {
         public volatile bool Connected, ActiveCall, Bluetooth, HfpOnly;
         public bool VirtualMonitor;
         public string Foreground;
-        public readonly Dictionary<string,int> Levels=new Dictionary<string,int>{{"old-music",55},{"usb",88},{"desk",50}};
+        public readonly Dictionary<string,int> Levels=new Dictionary<string,int>{{"old-music",55},{"usb",88},{"desk",50},{"hf",22},{"hfin",25}};
         public int LevelAtRoute;
         public float Signal;
         public bool RejectRoute;
@@ -29,12 +36,14 @@ internal sealed partial class AudioPanel
         }
         public override GainPoint[] GainPoints(string id) { return new[]{new GainPoint(0,-100),new GainPoint(Level(id),Level(id)-100),new GainPoint(100,0)}; }
         readonly HashSet<string> muted=new HashSet<string>();
-        public override bool Muted(string id) { return muted.Contains(id); }
-        public override void SetMuted(string id,bool value) { if (value) muted.Add(id); else muted.Remove(id); }
+        public override bool Muted(string id) { lock (muted) return muted.Contains(id); }
+        public override void SetMuted(string id,bool value) { lock (muted) { if (value) muted.Add(id); else muted.Remove(id); } }
+        public override float Meter(AudioCore.PeakMeter meter,string id) { return Signal; }
         public override float Peak(string id) { return Signal; }
         public override string TuningGuard() { return ActiveCall ? "会议保护" : null; }
         public readonly Stopwatch Clock = Stopwatch.StartNew();
         public int Scans, Writes;
+        public int SlowCycleRead;
         public long AppliedAt;
         public string[] Roles = { "old-console", "old-music", "old-call" };
         public string[] MicRoles = { null,null,null };
@@ -66,7 +75,11 @@ internal sealed partial class AudioPanel
             return g;
         }
         public override string Default(int flow,int role) { return flow == 0 ? Roles[role] : MicRoles[role]; }
-        public override string[] Outputs() { return (string[])Roles.Clone(); }
+        public override string[] Outputs() {
+            var snapshot=(string[])Roles.Clone();
+            if (Interlocked.Exchange(ref SlowCycleRead,0)==1) Thread.Sleep(380);
+            return snapshot;
+        }
         public override string[] Inputs() { return (string[])MicRoles.Clone(); }
         public override void RouteInputs(string[] targets,string[] expected)
         {
@@ -116,7 +129,7 @@ internal sealed partial class AudioPanel
                 throw new Exception("Tray menu cancelled or incomplete");
             string shortcut=expected==Keys.None ? "" : "Ctrl + Alt + "+expected;
             if (undo.ShortcutKeyDisplayString!=shortcut || (expected==Keys.None ?
-                !keyUndo.Text.Contains("时间线") || hint.Contains("撤销") :
+                !keyUndo.Text.Contains("切换记录") || hint.Contains("撤销") :
                 !keyUndo.Text.StartsWith(shortcut) || !hint.Contains(expected+" 撤销")))
                 throw new Exception("Displayed shortcut differs from registration");
         };
@@ -132,6 +145,7 @@ internal sealed partial class AudioPanel
     {
         WaitFor(() => hasSnapshot);
         SmokeTray();
+        PumpScanner();
         WaitFor(() => !gate.Running && !gate.Pending);
         var elapsed = new List<long>();
         preferNew = true; autonomy = 2; tuneEnabled=true;
@@ -148,6 +162,7 @@ internal sealed partial class AudioPanel
             elapsed.Add(device.AppliedAt - started);
             if (device.Scans != oldScans + 1) throw new Exception("burst performed extra scans, run "+i+" count "+(device.Scans-oldScans));
             var record = journal.LatestUndo();
+
             if (record == null || !record.LatencyMs.HasValue || Math.Abs(record.LatencyMs.Value - elapsed.Last()) > 100 || record.Evidence.SkipReason() != null) throw new Exception("decision replay mismatch");
             SmokeKey(3,i%2==0 ? Keys.F6 : Keys.F9);
             if (!device.Roles.SequenceEqual(new[] { "old-console","old-music","old-call" })) throw new Exception("Hotkey undo failed");
@@ -172,26 +187,57 @@ internal sealed partial class AudioPanel
         if (device.Muted("desk")) throw new Exception("Default microphone unmute");
         device.Levels["usb"]=25;
         if (device.Roles[1]!="old-music") throw new Exception("Unexpected cycle baseline");
+        string preservedCall=device.Roles[2];
         SmokeKey(1,Keys.F8);
-        if (device.Roles.Any(r=>r!="usb")) throw new Exception("Output cycle to next");
+        if (!device.Roles.SequenceEqual(new[]{"usb","usb",preservedCall})) throw new Exception("Output cycle did not preserve separate call device");
         SmokeKey(1,Keys.F8);
-        if (device.Roles.Any(r=>r!="old-music") || device.MicRoles.Any(r=>r!="desk"))
+        if (!device.Roles.SequenceEqual(new[]{"old-music","old-music",preservedCall}) || device.MicRoles.Any(r=>r!="desk"))
             throw new Exception("Output cycle wrap or input changed");
-        Console.WriteLine("Simulated F7 mute/unmute, F8 cycle and wrap, F6/F9 undo dispatch passed.");
+        Settled();
+        int beforeKeys=device.Writes;
+        device.SlowCycleRead=1;
+        var keyTime=Stopwatch.StartNew(); Cycle(); Cycle();
+        if (keyTime.ElapsedMilliseconds>200 || cycleRead==null || cycleSteps!=2)
+            throw new Exception("Rapid F8 keys blocked the window or lost steps");
+        WaitFor(()=>cycleRead==null && !switching); Settled();
+        if (device.Writes!=beforeKeys || device.Roles[1]!="old-music") throw new Exception("Two F8 presses failed to wrap");
+        device.SlowCycleRead=1;
+        Cycle();
+        var late=cycleRead;
+        SetDefault(EndpointView.Find(groups,0,"old-music"));
+        WaitFor(()=>late.IsCompleted && cycleRead==null && !switching); Settled();
+        if (device.Writes!=beforeKeys || device.Roles[1]!="old-music")
+            throw new Exception("Late F8 overrode a newer panel choice");
+        Console.WriteLine("Simulated F7 mute/unmute, F8 cycle, wrap, burst, newer click and F6/F9 undo dispatch passed.");
+    }
+
+    void SmokePick(AudioItem port)
+    {
+        SetDefault(port);
+        WaitFor(()=>!switching && !gate.Running);
+        if (status.Role==Tone.Bad) throw new InvalidOperationException(status.Text);
     }
 
     void SmokeKey(int id,Keys key)
     {
         var msg=Message.Create(Handle,0x0312,new IntPtr(id),new IntPtr(((int)key<<16)|3));
         WndProc(ref msg);
+        if (id==1) WaitFor(()=>!switching && cycleRead==null);
+        if (id==2) WaitFor(()=>!writingMute[1]);
     }
 
     void SmokeAutonomy(ReplayAudio device)
     {
         device.ActiveCall = false;
+        bool pinOnArrival=false;
         Action<int> insert = level => {
+            // Windows falls back to the independent mic while HFP is absent.
+            var originalInputs=device.MicRoles;
+            if (device.Bluetooth) device.MicRoles=Three("desk");
             device.Connected = false; bus.Publish(ScanReason.Removed);
             WaitFor(() => groups.Count == 1);
+            device.MicRoles=originalInputs;
+            if (pinOnArrival) SetCallPin(1,"hfin");
             journal.Clear(); quietUntil = 0; autonomy = level;
             device.Connected = true; bus.Publish(ScanReason.Added);
             WaitFor(() => groups.Count == 2);
@@ -203,14 +249,14 @@ internal sealed partial class AudioPanel
         AcceptOffer();
         if (journal.LatestUndo()!=null || device.Writes!=writes) throw new Exception("declined offer should not write");
         device.ActiveCall=true;
-        SetDefault(groups.Single(g=>g.Key=="usb").Outputs[0]);
+        SmokePick(groups.Single(g=>g.Key=="usb").Outputs[0]);
         if (device.Writes!=writes || device.Level("usb")!=88) throw new Exception("guarded manual cancel wrote roles or gain");
         ConfirmHighLevel=text=>{ device.Levels["usb"]=91; return true; };
         bool stale=false;
-        try { SetDefault(groups.Single(g=>g.Key=="usb").Outputs[0]); } catch (InvalidOperationException) { stale=true; }
+        try { SmokePick(groups.Single(g=>g.Key=="usb").Outputs[0]); } catch (InvalidOperationException) { stale=true; }
         if (!stale || device.Writes!=writes) throw new Exception("stale high-level consent");
         ConfirmHighLevel=text=>true;
-        SetDefault(groups.Single(g=>g.Key=="usb").Outputs[0]);
+        SmokePick(groups.Single(g=>g.Key=="usb").Outputs[0]);
         if (device.LevelAtRoute!=91 || ramp!=null || device.Writes!=writes+1) throw new Exception("confirmed manual route lost the protected gain");
         device.Roles=new[]{"old-console","old-music","old-call"};
         device.ActiveCall=false; device.Levels["usb"]=31; writes=device.Writes;
@@ -255,7 +301,17 @@ internal sealed partial class AudioPanel
         UndoRoute("test");
         if (!device.MicRoles.SequenceEqual(new[] { "desk","hfin","hfin" }) || device.Roles[1] != "old-music")
             throw new Exception("Bluetooth paired undo");
-        Console.WriteLine("Bluetooth stereo + independent microphone and mixed-role undo passed.");
+        device.MicRoles=new[]{"hfin","hfin","desk"};
+        insert(2);
+        if (device.Roles[1]!="usb" || fixedCalls[1]!="desk" || FollowsDefault(1,device.MicRoles))
+            throw new Exception("pairing lost the pre-existing dedicated communications mic");
+        UndoRoute("test");
+        pinOnArrival=true; device.MicRoles=new[]{"desk","hfin","hfin"};
+        insert(2);
+        if (device.Roles[1]!="old-music" || device.MicRoles[2]!="hfin" || journal.Records().Last().ReasonCode!="bluetooth_pair")
+            throw new Exception("paired output replaced a pinned communications mic");
+        pinOnArrival=false; SetCallPin(1,null);
+        Console.WriteLine("Bluetooth stereo + independent microphone, dedicated call mic and mixed-role undo passed.");
         journal.Clear(); quietUntil = 0; device.Foreground="游戏";
         bus.Publish(ScanReason.Poll);
         WaitFor(() => !gate.Running && !gate.Pending && device.Clock.ElapsedMilliseconds > 16500);
@@ -291,7 +347,7 @@ internal sealed partial class AudioPanel
         device.Signal=0; UndoRoute("test");
         device.RejectRoute=true; insert(2); device.RejectRoute=false;
         if (device.Level("usb")!=88 || device.Roles[1]=="usb") throw new Exception("pre-route volume rollback");
-        SetDefault(groups.Single(g=>g.Key=="usb").Outputs.First(p=>p.Id=="usb"));
+        SmokePick(groups.Single(g=>g.Key=="usb").Outputs.First(p=>p.Id=="usb"));
         WaitFor(()=>ramp==null);
         if (device.Level("usb")!=35 || device.LevelAtRoute>12) throw new Exception("manual route bypassed soft landing");
         rail.Index=TunePageIndex; RefreshTuningPage();
@@ -329,18 +385,64 @@ internal sealed partial class AudioPanel
         Console.WriteLine("Live audio groups={0}, output={1}, input={2}, callbacks={3}",groups.Count,
             groups.Sum(g => g.Outputs.Count),groups.Sum(g => g.Inputs.Count),events.Registered);
     }
+    static void CaptureModal(string folder,string file,string caption,Action open)
+    {
+        bool found=false;
+        var elapsed=Stopwatch.StartNew();
+        using (var capture=new System.Windows.Forms.Timer { Interval=140 }) {
+            capture.Tick+=delegate {
+                var dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(w=>w.Text==caption);
+                if (dialog==null) return;
+                bool loading=dialog.Controls.OfType<Caption>().Any(c=>c.Text=="正在查找…");
+                if (loading && elapsed.ElapsedMilliseconds<4500) return;
+                capture.Stop();
+                found=!loading && dialog.Controls.OfType<PillButton>().All(c=>c.Bottom<=dialog.ClientSize.Height);
+                if (!found && !loading) Console.WriteLine("Clipped button in "+caption);
+                using(var bmp=new Bitmap(dialog.Width,dialog.Height)) {
+                    dialog.DrawToBitmap(bmp,new Rectangle(0,0,bmp.Width,bmp.Height));
+                    bmp.Save(Path.Combine(folder,file+".png"));
+                }
+                if (file=="inactive") {
+                    var grid=dialog.Controls.OfType<DetailTable>().Single();
+                    int n=grid.Items.Count;
+                    found=found && grid.Items.Cast<ListViewItem>().All(row=>((AudioItem)row.Tag).State!=1);
+                    var search=dialog.Controls.OfType<TextBox>().Single();
+                    search.Text="no-such-test-device-73519";
+                    found=found && grid.Items.Count==0;
+                    search.Text="";
+                    found=found && grid.Items.Count==n;
+                    Console.WriteLine("Inactive inventory: {0} rows; search reset, no selectable live IDs",n);
+                }
+                dialog.Close();
+            };
+            capture.Start(); open();
+        }
+        if (!found) throw new Exception("Modal did not finish loading: "+caption);
+    }
+
     internal void SmokeViews(string folder)
     {
-        Open(); WaitFor(() => hasSnapshot);
+        Open();
+        WaitFor(()=>hasSnapshot && !readingLevels && !gate.Running);
+        Console.WriteLine("Manual panel {0}/{1}, active rows {2}/{3}, partial={4}, size={5}x{6}",lists[0].Count,lists[1].Count,
+            activeName[0].Text,activeName[1].Text,incomplete,ClientSize.Width,ClientSize.Height);
+        if (lists[0].Count!=groups.Sum(g=>g.Outputs.Count) || lists[1].Count!=groups.Sum(g=>g.Inputs.Count))
+            throw new Exception("Manual panel filtered a Windows endpoint");
+        foreach(var tool in new[]{findButton,mixerButton,refreshButton})
+            if (Theme.Measure(tool.Text,Theme.Face(this,9.5f))+P(38)>tool.Width)
+                throw new Exception("Top toolbar clips "+tool.Text);
+        hotOut=hotMic=true; undoKey=Keys.F6; UpdateShortcuts();
+        preferNew=true; autoRoute.Set(true); RefreshSmartSettings(); SetStatus(hint,Tone.Muted);
         for (int i = 0; i < 4; i++)
         {
             rail.Index = i; LayoutAll(); Update();
             if (!status.Visible || status.Top<pages[i].Bottom || !historyButton.Visible)
                 throw new Exception("Feedback must remain accessible on page "+i);
+            if (i==0) WaitFor(()=>!readingLevels);
             if (i == UpdatePageIndex)
             {
-                var available = new UpdateResult(UpdateState.Available,"发现新版本 v1.8.0。","v1.8.0") {
-                    Package = new UpdatePackage(1,123,new String('a',64),new Version(1,8,0))
+                var available = new UpdateResult(UpdateState.Available,"发现新版本 v1.9.0。","v1.9.0") {
+                    Package = new UpdatePackage(1,123,new String('a',64),new Version(1,9,0))
                 };
                 updates.ShowRelease(available);
                 if (!updates.Controls.Find("InstallUpdate",true).Any(c => c.Visible && c.Enabled))
@@ -350,9 +452,10 @@ internal sealed partial class AudioPanel
         }
         rail.Index=TunePageIndex;
         for (int i=0;i<3;i++) {
-            SelectTuneTab(i);
-            if (i==0 && (comfortState.Bottom>Math.Min(capLabel.Top,phoneCap.Top) ||
-                Math.Max(capLabel.Bottom,phoneCap.Bottom)>referenceButton.Top || restoreOutput.Bottom>tuneCards[0].Height))
+            SelectTuneTab(i); WaitFor(()=>!readingTune);
+            if (i==0 && (comfortState.Bottom>referenceButton.Top || restoreOutput.Bottom>tuneCards[0].Height ||
+                (phoneCap.Visible && (comfortState.Bottom>Math.Min(capLabel.Top,phoneCap.Top) ||
+                Math.Max(capLabel.Bottom,phoneCap.Bottom)>referenceButton.Top))))
                 throw new Exception("Comfort instructions, headphone ceiling and buttons need separate rows.");
             if (i==2) {
                 WaitFor(()=>presets!=null);
@@ -364,9 +467,12 @@ internal sealed partial class AudioPanel
             Update();
             using (var bmp=new Bitmap(Width,Height)) { DrawToBitmap(bmp,new Rectangle(0,0,Width,Height)); bmp.Save(Path.Combine(folder,"tuning-"+i+".png")); }
         }
+        if (eqPlan==null || !eqPlot.Visible || !filterList.Visible || eqPlot.Right>=filterList.Left)
+            throw new Exception("Missing EQ response or parameters");
         var fullSize=ClientSize;
         ClientSize=new Size(P(980),P(560));
         LayoutAll(); Update();
+        Console.WriteLine("EQ compact: available={0}, feedback bottom={1}, table height={2}",tunePage.ClientSize.Height,tuneFeedback.Bottom,filterList.Height);
         if (applyEq.Bottom+tuneCards[2].Top>tunePage.ClientSize.Height || stopAudio.Bottom>tunePage.ClientSize.Height ||
             tuneFeedback.Bottom>tunePage.ClientSize.Height || filterList.Height<P(64))
             throw new Exception("Compact EQ controls below viewport");
@@ -376,7 +482,24 @@ internal sealed partial class AudioPanel
         rail.Index=0; LayoutAll(); Update();
         if (lane[1].Bottom>pages[0].Height || mute[1].Bottom>lane[1].Height || summary.Bottom>pages[0].Height)
             throw new Exception("Compact window clips a device action");
-        ClientSize=fullSize; rail.Index=TunePageIndex; LayoutAll();
+        WaitFor(()=>!readingLevels);
+        using(var bmp=new Bitmap(Width,Height)) { DrawToBitmap(bmp,new Rectangle(0,0,Width,Height)); bmp.Save(Path.Combine(folder,"compact-devices.png")); }
+        var minimum=MinimumSize;
+        MinimumSize=Size.Empty;
+        ClientSize=new Size(P(780),P(420)); LayoutAll(); Update();
+        foreach (var list in lists) {
+            if (list.HorizontalScroll.Visible || list.Controls.Cast<Control>().Any(c=>c.Right>list.ClientSize.Width))
+                throw new Exception("Unexpected horizontal scrollbar on device list "+list.Width+" x "+list.Height+
+                    " client "+list.ClientSize+" display "+list.DisplayRectangle+" right "+list.Controls.Cast<Control>().Max(c=>c.Right));
+        }
+        if (lists[1].Bottom>communication.Top || communication.Bottom>summary.Top || summary.Bottom>pages[0].Height ||
+            summaryReason.Visible || calls[1].Bottom>communication.Height || rail.Right>findButton.Left)
+            throw new Exception("Minimum-height input or call area clipped");
+        using (var bmp=new Bitmap(Width,Height)) { DrawToBitmap(bmp,new Rectangle(0,0,Width,Height)); bmp.Save(Path.Combine(folder,"tiny.png")); }
+        MinimumSize=minimum; ClientSize=fullSize; LayoutAll();
+        CaptureModal(folder,"inactive","查找设备",FindMissingDevices);
+        if (ports[0].Count>0) CaptureModal(folder,"details","输出设备",()=>InspectPort(ports[0][0]));
+        rail.Index=TunePageIndex; LayoutAll();
         using (var picker = new ModelPicker(presets, presets.First(p => p.Model == "Sony WH-1000XM4")))
         {
             picker.Show(this); Update(); Application.DoEvents();
@@ -385,7 +508,7 @@ internal sealed partial class AudioPanel
         using (var capture = new System.Windows.Forms.Timer { Interval = 180 })
         {
             capture.Tick += delegate {
-                var dialog = Application.OpenForms.Cast<Form>().FirstOrDefault(w => w.Text == "活动时间线");
+                var dialog = Application.OpenForms.Cast<Form>().FirstOrDefault(w => w.Text == "切换记录");
                 if (dialog == null) return;
                 capture.Stop();
                 using (var bmp = new Bitmap(dialog.Width,dialog.Height)) { dialog.DrawToBitmap(bmp,new Rectangle(0,0,dialog.Width,dialog.Height)); bmp.Save(Path.Combine(folder,"decisions.png")); }
@@ -398,22 +521,30 @@ internal sealed partial class AudioPanel
         {
             osd.Display();
             using (var bmp = new Bitmap(osd.Width,osd.Height)) { osd.DrawToBitmap(bmp,osd.ClientRectangle); bmp.Save(Path.Combine(folder,"overlay.png")); }
-            WaitFor(() => osd.IsDisposed);
+            osd.Close();
         }
-        var sample = new List<AudioItem> {
-            new AudioItem { Id="usb",Name="USB 耳机",Flow=0 },
-            new AudioItem { Id="desk",Name="HECATE G1200",Flow=0 }
-        };
-        using (var many=new QuickPanel(Enumerable.Repeat(sample[0],16).ToList(),p=>false,38,false,delegate {},delegate {},delegate {},delegate {})) {
-            var scroll=many.Controls.OfType<Panel>().Single();
-            if (!scroll.AutoScroll || scroll.Controls.Count!=16 || scroll.Controls[15].Bottom<=scroll.Height ||
+        var sample=new SmartGroup { Name="USB",Key="usb",Kind="USB" };
+        for(int n=0;n<16;n++) sample.Outputs.Add(new AudioItem { Id="sample"+n,Name="USB "+n,Flow=0 });
+        var demo=new[]{EndpointView.Rows(new[]{sample},0),new List<EndpointView>()};
+        using (var many=new QuickPanel(demo,new[]{"sample1",null},new[]{"sample2",null},delegate{},delegate{},delegate{},delegate{},delegate{},delegate{})) {
+            var scroll=many.Controls.OfType<DeviceList>().First();
+            if (!scroll.AutoScroll || scroll.Count!=16 || scroll.Controls.OfType<PortButton>().Last().Bottom<=scroll.Height ||
                 many.Height>Screen.FromPoint(Cursor.Position).WorkingArea.Height) throw new Exception("Long quick list or pinned controls");
         }
-        using (var quickPanel = new QuickPanel(sample,p => p.Id=="desk",38,false,delegate {},delegate {},delegate {},delegate {}))
+        using (var quickPanel = new QuickPanel(ports,MainRoutes(),CallRoutes(),delegate{},delegate{},delegate{},delegate{},delegate{},delegate{}))
         {
             quickPanel.Display();
             if (quickPanel.IsDisposed) throw new Exception("Quick panel closed before it could be captured");
-            using (var bmp = new Bitmap(quickPanel.Width,quickPanel.Height)) { quickPanel.DrawToBitmap(bmp,quickPanel.ClientRectangle); bmp.Save(Path.Combine(folder,"quick.png")); }
+            for(int i=0;i<2;i++) {
+                string id=MainRoutes()[i];
+                if(id!=null) quickPanel.Sync(i,audio.Level(id),audio.Muted(id));
+                quickPanel.Controls.OfType<NavRail>().Single().Index=i;
+                if(quickPanel.Controls.OfType<DeviceList>().Single(c=>c.Visible).Count!=ports[i].Count)
+                    throw new Exception("Tray and panel device lists disagree");
+                using (var bmp = new Bitmap(quickPanel.Width,quickPanel.Height)) {
+                    quickPanel.DrawToBitmap(bmp,quickPanel.ClientRectangle); bmp.Save(Path.Combine(folder,i==0?"quick.png":"quick-input.png"));
+                }
+            }
         }
     }
     internal static void WaitFor(Func<bool> condition)
@@ -429,11 +560,13 @@ internal sealed partial class AudioPanel
 
 internal static class PanelSmokeTest
 {
+    internal static bool Synthetic;
     [STAThread] public static int Main(string[] args)
     {
         try
         {
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            Control.CheckForIllegalCrossThreadCalls=true;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string folder = Environment.GetEnvironmentVariable("DESKAUDIO_SMOKE_DIR");
@@ -441,33 +574,48 @@ internal static class PanelSmokeTest
             if (args[0]=="bridge") { TuningStream.CheckWindowsBridge(); return 0; }
             bool replay = args[0] == "replay";
             Theme.Palette(args.Contains("dark"));
-            if (args.Length > 2) typeof(Theme).GetField("scale",BindingFlags.NonPublic | BindingFlags.Static)
-                .SetValue(null,Single.Parse(args[2],System.Globalization.CultureInfo.InvariantCulture));
-            var fake = replay ? new AudioPanel.ReplayAudio() : null;
+            if (args.Length>2) Theme.PreviewScale=Single.Parse(args[2],System.Globalization.CultureInfo.InvariantCulture);
+            AudioPanel.ReplayAudio fake=null;
+            if (replay) fake=new AudioPanel.ReplayAudio();
+            if (args[0]=="interaction" || args[0]=="displays") fake=new AudioPanel.InteractionAudio();
+            if (args[0]=="landing") fake=new AudioPanel.LandingReplayAudio();
+            if (args[0]=="discovery") fake=new AudioPanel.DiscoveryReplayAudio();
+            if (args[0]=="gallery") fake=new AudioPanel.GalleryAudio();
+            Synthetic=fake!=null;
             using (var open = new EventWaitHandle(false,EventResetMode.AutoReset))
-            using (var form = new AudioPanel(true,open,fake ?? new PanelAudio()))
+            using (var form = new AudioPanel(true,open,fake ?? (PanelAudio)new AudioPanel.ReadOnlyAudio()))
             {
-                if (replay) form.SmokeReplay(fake);
-                else
-                {
-                    form.SmokeHardware();
-                    if (args[0] == "view") form.SmokeViews(folder);
-                    else
-                    {
-                        var process = Process.GetCurrentProcess(); var start = process.TotalProcessorTime;
-                        var clock = Stopwatch.StartNew();
-                        using (var context = new ApplicationContext())
-                        using (var stop = new System.Windows.Forms.Timer { Interval = 22000 })
-                        {
-                            stop.Tick += delegate { stop.Stop(); context.ExitThread(); };
-                            stop.Start(); Application.Run(context);
-                        }
-                        process.Refresh();
-                        Console.WriteLine("Tray idle (22s): CPU {0:F3}% of host, working set {1:F1} MiB",
-                            (process.TotalProcessorTime-start).TotalMilliseconds*100/clock.Elapsed.TotalMilliseconds/Environment.ProcessorCount,
-                            process.WorkingSet64/1048576.0);
-                    }
+                Exception failure=null;
+                bool observing=false;
+                using (var loop=new ApplicationContext()) {
+                    form.BeginInvoke((Action)delegate {
+                      try {
+                        if (replay) { form.SmokeReplay(fake); return; }
+                        if (args[0]=="interaction") { form.SmokeInteraction(); return; }
+                        if (args[0]=="displays") { form.SmokeDisplays(folder); return; }
+                        if (args[0]=="landing") { form.SmokeLandingInterruptions(); return; }
+                        if (args[0]=="discovery") { form.SmokeDiscovery(); return; }
+                        if (args[0]=="gallery") { form.Gallery(folder); return; }
+                        form.SmokeHardware();
+                        if (args[0]=="view") { form.SmokeViews(folder); return; }
+                        var process=Process.GetCurrentProcess();
+                        var start=process.TotalProcessorTime;
+                        var clock=Stopwatch.StartNew();
+                        var stop=new System.Windows.Forms.Timer { Interval=22000 };
+                        stop.Tick+=delegate {
+                            stop.Stop(); stop.Dispose(); process.Refresh();
+                            Console.WriteLine("Tray idle (22s): CPU {0:F3}% of host, working set {1:F1} MiB",
+                                (process.TotalProcessorTime-start).TotalMilliseconds*100/clock.Elapsed.TotalMilliseconds/Environment.ProcessorCount,
+                                process.WorkingSet64/1048576.0);
+                            loop.ExitThread();
+                        };
+                        stop.Start(); observing=true;
+                      } catch(Exception error) { failure=error; Console.Error.WriteLine(error); }
+                      finally { if (!observing) loop.ExitThread(); }
+                    });
+                    Application.Run(loop);
                 }
+                if (failure!=null) return 1;
             }
             return 0;
         }

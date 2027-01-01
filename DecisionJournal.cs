@@ -116,6 +116,8 @@ internal sealed class DecisionRecord
     public string Result { get; set; }
     public string Related { get; set; }
     public string[] Before { get; set; }
+    // v1.8 can leave the communications endpoint on a dedicated device.
+    public string[] After { get; set; }
     public string ReasonCode { get; set; }
     public RouteTiming Timing { get; set; }
     public long? LatencyMs { get; set; }
@@ -133,6 +135,7 @@ internal sealed class DecisionRecord
     {
         var copy=(DecisionRecord)MemberwiseClone();
         if (Before!=null) copy.Before=(string[])Before.Clone();
+        if (After!=null) copy.After=(string[])After.Clone();
         if (InputBefore!=null) copy.InputBefore=(string[])InputBefore.Clone();
         if (InputAfter!=null) copy.InputAfter=(string[])InputAfter.Clone();
         if (Timing!=null) copy.Timing=Timing.Copy();
@@ -327,8 +330,12 @@ internal sealed class DecisionJournal
     }
     public DecisionRecord LatestUndo()
     {
+        return UndoCandidate(Records());
+    }
+    internal static DecisionRecord UndoCandidate(IEnumerable<DecisionRecord> records)
+    {
         var closed = new HashSet<string>();
-        foreach (var r in Enumerable.Reverse(Records()))
+        foreach (var r in Enumerable.Reverse(records))
         {
             if (r.Imported) continue;
             if (r.Result == "manual") break;

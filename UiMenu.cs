@@ -35,14 +35,14 @@ internal static class ThemedMenu
         }
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
         {
-            Theme.Draw(e.Graphics, "", Theme.Icons(10f), e.ImageRectangle, Theme.Accent, TextFormatFlags.HorizontalCenter);
+            AudioMark.Draw(e.Graphics,Mark.Check,e.ImageRectangle,Theme.Accent);
         }
     }
 
-    public static void Apply(ContextMenuStrip menu)
+    public static void Apply(ContextMenuStrip menu,Control anchor=null)
     {
         menu.Renderer = new Renderer();
-        menu.Font = Theme.Face(9.5f);
+        menu.Font = Theme.MenuFont(anchor);
         menu.BackColor = Theme.Surface;
         menu.ForeColor = Theme.Ink;
         menu.ShowImageMargin = false;
@@ -54,16 +54,19 @@ internal static class ThemedMenu
     public static void Choose(Control anchor, IList<string> labels, int current, Action<int> pick)
     {
         var menu = new ContextMenuStrip();
-        Apply(menu);
+        Apply(menu,anchor);
         for (int i = 0; i < labels.Count; i++)
         {
             int n = i;
-            var item = new ToolStripMenuItem(labels[i]) { Checked = i == current };
+            var item = new ToolStripMenuItem(labels[i].Replace("&","&&")) { Checked = i == current };
             item.Click += delegate { pick(n); };
             menu.Items.Add(item);
         }
         menu.MinimumSize = new Size(anchor.Width, 0);
-        menu.Closed += delegate { anchor.BeginInvoke((Action)menu.Dispose); };
+        menu.Closed+=delegate {
+            if (anchor.IsHandleCreated && !anchor.IsDisposed) anchor.BeginInvoke((Action)menu.Dispose);
+            else menu.Dispose();
+        };
         menu.Show(anchor, new Point(0, anchor.Height + 4));
     }
 }

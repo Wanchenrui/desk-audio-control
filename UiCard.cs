@@ -2,85 +2,99 @@ using System;
 using System.Drawing;
 using System.Windows.Forms;
 
-// One row of the device list: what is shown for a SmartGroup, without any policy.
-internal sealed class DeviceRow
+// The entire row chooses an endpoint. Its separate sibling button opens
+// the controls for that very endpoint without changing a default.
+internal sealed class PortButton : ActionControl
 {
-    public SmartGroup Group;
-    public string Title, Sub, Glyph;
-    public bool Out, In, Dim;
-    public string Key { get { return Group.Key; } }
-    public bool SameLook(DeviceRow o)
-    {
-        return o != null && Title == o.Title && Sub == o.Sub && Glyph == o.Glyph && Out == o.Out && In == o.In && Dim == o.Dim;
-    }
-}
+    public EndpointView Row { get; private set; }
+    bool selected,calls,pending;
+    public bool Selected { get { return selected; } }
+    public bool Pending { get { return pending; } set { if (pending!=value) { pending=value; Invalidate(); } } }
+    public event Action Details;
+    public PortButton() { AccessibleRole=AccessibleRole.RadioButton; }
 
-// Selectable device card. Up and Down move through the owning DeviceList.
-internal sealed class DeviceCard : UiControl
-{
-    bool selected;
-    public DeviceRow Row;
-    public event EventHandler Picked;
+    public void Bind(EndpointView row,bool isDefault,bool isCall)
+    {
+        if (Row!=null && !String.Equals(Row.Port.Id,row.Port.Id,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Port buttons cannot be rebound to another endpoint.");
+        bool redraw=Row==null || Row.Title!=row.Title || Row.Kind!=row.Kind ||
+            Row.Available!=row.Available || Row.Form!=row.Form || Row.Headset!=row.Headset || selected!=isDefault || calls!=isCall;
+        Row=row; selected=isDefault; calls=isCall;
+        if (!redraw) return;
+        Text=row.Title;
+        AccessibleName=(row.Port.Flow==0 ? "输出 " : "输入 ")+row.Title+(selected ? "，当前默认" : "")+
+            (calls ? "，通话默认" : "")+(row.Available ? "" : "，已断开");
+        AccessibleDescription=row.Port.Name+"。按 Enter 切换，Shift + F10 打开详情。";
+        Cursor=row.Available ? Cursors.Hand : Cursors.Default;
+        Invalidate(); AccessibilityNotifyClients(AccessibleEvents.StateChange,-1);
+    }
 
-    public DeviceCard() { Cursor = Cursors.Hand; AccessibleRole = AccessibleRole.ListItem; }
-    public bool Selected
+    sealed class RadioPeer : Peer
     {
-        get { return selected; }
-        set { if (selected != value) { selected = value; Invalidate(); AccessibilityNotifyClients(AccessibleEvents.StateChange, -1); } }
+        public RadioPeer(PortButton row) : base(row) {}
+        public override string DefaultAction { get { return "切换设备"; } }
+        public override AccessibleStates State
+        {
+            get {
+                var owner=(PortButton)Owner;
+                return base.State | (owner.Selected ? AccessibleStates.Checked : 0) |
+                    (owner.Row!=null && !owner.Row.Available ? AccessibleStates.Unavailable : 0);
+            }
+        }
     }
-    public void Bind(DeviceRow row)
-    {
-        bool changed = !row.SameLook(Row);
-        Row = row;
-        AccessibleName = row.Title + "，" + row.Sub;
-        if (changed) Invalidate();
-    }
-    void Raise() { EventHandler h = Picked; if (h != null) h(this, EventArgs.Empty); }
-    protected override void OnClick(EventArgs e) { base.OnClick(e); Focus(); Raise(); }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new RadioPeer(this); }
     protected override bool IsInputKey(Keys key)
     {
-        return key == Keys.Up || key == Keys.Down || key == Keys.Enter || key == Keys.Space || base.IsInputKey(key);
+        return key==Keys.Up || key==Keys.Down || key==Keys.Home || key==Keys.End ||
+            key==Keys.PageUp || key==Keys.PageDown || key==Keys.Right || base.IsInputKey(key);
     }
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        var list = Parent as DeviceList;
-        if (e.KeyCode == Keys.Up && list != null) { list.Step(-1); e.Handled = true; }
-        else if (e.KeyCode == Keys.Down && list != null) { list.Step(1); e.Handled = true; }
-        else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) { Raise(); e.Handled = true; }
-        base.OnKeyDown(e);
+        var list=Parent as DeviceList;
+        if (e.KeyData==Keys.Apps || e.KeyData==(Keys.Shift|Keys.F10)) {
+            if (Details!=null) Details();
+            e.SuppressKeyPress=true;
+        } else if (list!=null && list.Navigate(this,e.KeyData)) e.SuppressKeyPress=true;
+        else base.OnKeyDown(e);
     }
-
-    // Draws a status pill ending at x = right and returns where the next one may end.
-    static int Pill(Graphics g, string text, int right, int mid, float k, Tone tone)
+    protected override void OnMouseUp(MouseEventArgs e)
     {
-        Font f = Theme.Face(8.5f);
-        int w = Theme.Measure(text, f) + (int)(30 * k), h = (int)(22 * k), x = right - w;
-        Color c = Theme.Pick(tone);
-        Theme.Fill(g, new RectangleF(x, mid - h / 2f, w, h), h / 2f, Theme.Mix(Theme.Surface, c, Theme.Dark ? 0.3f : 0.14f));
-        using (var b = new SolidBrush(c)) g.FillEllipse(b, x + 10 * k, mid - 3.5f * k, 7 * k, 7 * k);
-        Theme.Draw(g, text, f, new Rectangle(x + (int)(22 * k), mid - h / 2, w - (int)(28 * k), h), c, TextFormatFlags.Left);
-        return x - (int)(6 * k);
+        base.OnMouseUp(e);
+        if (e.Button==MouseButtons.Right && Details!=null && ClientRectangle.Contains(e.Location)) Details();
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        if (Row == null) return;
-        var g = e.Graphics; Theme.Quality(g); float k = Theme.K(this);
-        var r = new RectangleF(0.5f * k, 0.5f * k, Width - k, Height - k);
-        Color back = selected ? Theme.AccentSoft : Theme.Mix(Theme.Surface, Theme.SurfaceHi, Hot ? 1f : 0f);
-        Theme.Fill(g, r, 14 * k, back);
-        Theme.Outline(g, r, 14 * k, selected ? Theme.Accent : Theme.Border, (selected ? 1.6f : 1f) * k);
-        float tile = 44 * k;
-        var t = new RectangleF(14 * k, (Height - tile) / 2f, tile, tile);
-        bool live = Row.Out || Row.In;
-        Theme.Fill(g, t, 12 * k, live ? Theme.Accent : (selected ? Theme.Surface : Theme.SurfaceHi));
-        Theme.Draw(g, Row.Glyph, Theme.Icons(16f), Rectangle.Round(t), live ? Theme.OnAccent : (Row.Dim ? Theme.Muted : Theme.Accent), TextFormatFlags.HorizontalCenter);
-        int right = Width - (int)(14 * k), subMid = (int)(46 * k);
-        if (Row.In) right = Pill(g, "输入", right, subMid, k, Tone.Good);
-        if (Row.Out) right = Pill(g, "输出", right, subMid, k, Tone.Good);
-        int x = (int)(70 * k), full = Math.Max(0, Width - (int)(14 * k) - x), w = Math.Max(0, right - x);
-        Theme.Draw(g, Row.Title, Theme.Face(10f, FontStyle.Bold), new Rectangle(x, (int)(11 * k), full, (int)(24 * k)), Row.Dim ? Theme.Muted : Theme.Ink, TextFormatFlags.Left);
-        Theme.Draw(g, Row.Sub, Theme.Face(8.5f), new Rectangle(x, (int)(36 * k), w, (int)(20 * k)), Theme.Muted, TextFormatFlags.Left);
-        if (Ringed) Theme.Ring(g, new RectangleF(0, 0, Width, Height), 15 * k, k);
+        if (Row==null) return;
+        var g=e.Graphics; Theme.Quality(g);
+        float k=Theme.K(this);
+        int pad=Theme.Px(this,10),d=Theme.Px(this,19);
+        Color ink=!Row.Available ? Theme.Muted : selected ? Theme.Accent : Theme.Ink;
+        if (Hot || Pressed || selected || pending) {
+            Color fill=selected ? Theme.AccentSoft : Theme.SurfaceHi;
+            if (Hot || Pressed) fill=Theme.Mix(fill,Theme.Ink,Pressed ? .08f : .028f);
+            Theme.Fill(g,new RectangleF(0,1,Width,Height-2),4*k,fill);
+        }
+        AudioMark.Draw(g,AudioMark.Device(Row),new Rectangle(pad,(Height-d)/2,d,d),selected ? ink : Theme.Muted);
+        int left=pad+d+Theme.Px(this,12);
+        int right=Width-pad;
+        string state=pending ? "切换中" : !Row.Available ? "已断开" : selected ? "默认" : calls ? "通话" : "";
+        if (state!="") {
+            var font=Theme.Face(this,9f,selected ? FontStyle.Bold : FontStyle.Regular);
+            int sw=Theme.Measure(state,font);
+            Theme.Draw(g,state,font,new Rectangle(right-sw-2,0,sw+2,Height),selected || pending ? Theme.Accent : Theme.Muted,TextFormatFlags.Right);
+            right-=sw+Theme.Px(this,6);
+            if (selected && !pending && Row.Available) {
+                int dd=Theme.Px(this,15);
+                AudioMark.Draw(g,Mark.Check,new Rectangle(right-dd,(Height-dd)/2,dd,dd),Theme.Accent);
+                right-=dd;
+            }
+        } else {
+            Theme.Draw(g,Row.Kind,Theme.Face(this,9f),new Rectangle(right-Theme.Px(this,68),0,Theme.Px(this,68),Height),Theme.Muted,TextFormatFlags.Right);
+            right-=Theme.Measure(Row.Kind,Theme.Face(this,9f));
+        }
+        Theme.Draw(g,Row.Title,Theme.Face(this,10.5f,selected ? FontStyle.Bold : FontStyle.Regular),
+            new Rectangle(left,0,right-left-Theme.Px(this,10),Height),ink,TextFormatFlags.Left);
+        if (Ringed) Theme.Ring(g,ClientRectangle,4*k,k);
     }
 }

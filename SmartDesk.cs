@@ -26,12 +26,38 @@ internal static class LocalSettings
 internal static class DeskIcon
 {
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
-    public static Icon Create(){using(var b=new Bitmap(32,32))using(var g=Graphics.FromImage(b))using(var pen=new Pen(Color.White,2.6f)){
-        g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        using(var brush=new SolidBrush(Color.FromArgb(0,99,93)))g.FillEllipse(brush,0,0,31,31);
-        g.DrawLine(pen,9,13,9,19);g.DrawLine(pen,15,7,15,25);g.DrawLine(pen,21,11,21,21);
-        var h=b.GetHicon();try{using(var ico=Icon.FromHandle(h))return (Icon)ico.Clone();}finally{DestroyIcon(h);}
-    }}
+    // Two offset fader caps survive at the taskbar's smallest size.
+    internal static Bitmap Render(int size)
+    {
+        var image=new Bitmap(size,size,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using(var g=Graphics.FromImage(image))
+        using(var plate=new SolidBrush(Color.FromArgb(255,119,70)))
+        using(var ink=new SolidBrush(Color.FromArgb(40,42,41)))
+        using(var cap=new SolidBrush(Color.FromArgb(252,249,236)))
+        using(var path=new System.Drawing.Drawing2D.GraphicsPath()) {
+            g.ScaleTransform(size/32f,size/32f);
+            path.AddArc(0,0,14,14,180,90); path.AddArc(18,0,14,14,270,90);
+            path.AddArc(18,18,14,14,0,90); path.AddArc(0,18,14,14,90,90); path.CloseFigure();
+            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.FillPath(plate,path);
+            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.None;
+            for(int i=0;i<2;i++) {
+                int x=i==0 ? 10 : 22,y=i==0 ? 10 : 20;
+                g.FillRectangle(ink,x-2,6,4,20);
+                g.FillRectangle(ink,x-5,y-2,10,7);
+                g.FillRectangle(cap,x-5,y-2,10,5);
+            }
+        }
+        return image;
+    }
+    public static Icon Create()
+    {
+        using (var bitmap=Render(32)) {
+            var handle=bitmap.GetHicon();
+            try { using(var icon=Icon.FromHandle(handle)) return (Icon)icon.Clone(); }
+            finally { DestroyIcon(handle); }
+        }
+    }
 }
 internal static class Program
 {

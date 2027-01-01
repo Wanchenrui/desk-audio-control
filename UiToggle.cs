@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Windows.Forms;
 
 // Switch with a text label. Checked raises CheckedChanged; Set updates the state silently.
-internal sealed class ToggleSwitch : UiControl
+internal sealed class ToggleSwitch : ActionControl
 {
     bool on;
     float pos;
@@ -32,23 +32,16 @@ internal sealed class ToggleSwitch : UiControl
     }
     public void Set(bool value) { on = value; pos = value ? 1f : 0f; anim.Stop(); Invalidate(); }
 
-    sealed class Peer : Control.ControlAccessibleObject
+    sealed class TogglePeer : Peer
     {
-        public Peer(ToggleSwitch owner) : base(owner) { }
+        public TogglePeer(ToggleSwitch owner) : base(owner) { }
         public override AccessibleStates State
         {
             get { AccessibleStates s = base.State; return ((ToggleSwitch)Owner).on ? s | AccessibleStates.Checked : s; }
         }
     }
-    protected override AccessibleObject CreateAccessibilityInstance() { return new Peer(this); }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new TogglePeer(this); }
     protected override void OnClick(EventArgs e) { if (Enabled) Checked = !on; base.OnClick(e); }
-    protected override bool IsInputKey(Keys key) { return key == Keys.Space || base.IsInputKey(key); }
-    protected override void OnKeyUp(KeyEventArgs e)
-    {
-        if (e.KeyCode == Keys.Space) { e.Handled = true; OnClick(EventArgs.Empty); }
-        base.OnKeyUp(e);
-    }
-    protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; base.OnEnabledChanged(e); }
     protected override void Dispose(bool disposing) { if (disposing) anim.Dispose(); base.Dispose(disposing); }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -61,11 +54,11 @@ internal sealed class ToggleSwitch : UiControl
         if (!Enabled) back = Theme.Mix(back, Theme.Surface, 0.55f);
         Theme.Fill(g, track, h / 2f, back);
         float d = 16f * k, x = track.X + 3f * k + (w - d - 6f * k) * pos;
-        Color thumb = Theme.Mix(Theme.Dark ? Theme.Muted : Theme.Surface, Theme.OnAccent, pos);
+        Color thumb = Theme.Mix(Theme.Dark ? Theme.Muted : Theme.Surface, Theme.Dark ? Theme.Deck : Theme.OnAccent, pos);
         using (var b = new SolidBrush(thumb)) g.FillEllipse(b, x, y + (h - d) / 2f, d, d);
         int left = (int)(w + 14f * k);
         if (!String.IsNullOrEmpty(Text))
-            Theme.Draw(g, Text, Theme.Face(9f), new Rectangle(left, 0, Math.Max(0, Width - left), Height),
+            Theme.Draw(g, Text, Theme.Face(this,9f), new Rectangle(left, 0, Math.Max(0, Width - left), Height),
                        Enabled ? Theme.Ink : Theme.Muted, TextFormatFlags.Left | TextFormatFlags.WordBreak);
         if (Ringed) Theme.Ring(g, new RectangleF(0, y - k, w + 2f * k, h + 2f * k), h / 2f + k, k);
     }

@@ -10,7 +10,7 @@ using System.Windows.Forms;
 
 // Window shell, tray icon, hot keys and the refresh loop.
 // Device model: AudioPanel.Logic.cs. Commands: AudioPanel.Actions.cs. Controls: AudioPanel.Devices.cs, AudioPanel.Pages.cs.
-internal sealed partial class AudioPanel : Form
+internal sealed partial class AudioPanel : DpiWindow
 {
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
@@ -29,7 +29,7 @@ internal sealed partial class AudioPanel : Form
     ScanReason pendingReasons;
     readonly HashSet<string> pendingIds=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     bool fullScan;
-    long pendingSince;
+    long pendingSince,lastPresented;
     long nextJournalCleanup=24L*60*60*1000;
     long actionRevision, quietUntil;
     bool hasSnapshot, cycleOnReady;
@@ -43,14 +43,15 @@ internal sealed partial class AudioPanel : Form
     readonly NotifyIcon tray = new NotifyIcon();
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly string[] modes = { "auto", "speaker", "headphones", "microphone", "duplex", "show", "hide" };
-    readonly string[] modeText = { "自动识别", "音箱（使用输出）", "耳机（使用输出）", "话筒（使用输入）", "耳麦（输入和输出）", "加入日常设备", "收进其他接口" };
+    readonly string[] modeText = { "自动识别", "音箱（只用输出）", "耳机（只用输出）", "麦克风（只用输入）", "耳麦（输入和输出）", "加入常用设备", "不参与轮换和自动切换" };
     NavRail rail;
     Surface[] pages;
     UpdatePage updates;
     List<SmartGroup> groups = new List<SmartGroup>();
-    string defaultOut, defaultIn, portSignature, hint = "";
+    string defaultOut, defaultIn, hint = "";
     bool busy, closing, hotOut, hotMic, preferNew, built;
     long nextScan = long.MaxValue, nextView, nextPoll, statusUntil;
+    readonly DiscoverySchedule discoverySchedule=new DiscoverySchedule();
     readonly ScanGate gate = new ScanGate(180, 850);
     Task historyWarm;
     Task<Snapshot> firstSnapshot;
@@ -81,19 +82,21 @@ internal sealed partial class AudioPanel : Form
     internal AudioPanel(bool hidden, EventWaitHandle open, PanelAudio audio, Func<IntPtr,int,Keys,int> bind=null)
     {
         this.audio = audio;
+        peakReader=new MeterSampler(audio);
+        Disposed+=delegate { peakReader.Dispose(); };
         events = new EndpointEvents(bus);
         // Overlap cold COM discovery and the initial journal read with window creation.
         // Only the normal UI scan loop may consume this snapshot.
         firstSnapshot=Task.Run(()=>TakeSnapshot());
         historyWarm=Task.Run((Action)WarmHistory);
         openEvent = open; preferNew = LocalSettings.Get("PreferNewOutput") == "1";
-        Text = "桌面音频"; Icon = DeskIcon.Create(); Font = Theme.Face(9f);
+        Text = "桌面音频"; Icon = DeskIcon.Create(); Font = Theme.Face(this,9f);
         AutoScaleMode = AutoScaleMode.None; DoubleBuffered = true;
         BackColor = Theme.Window; ForeColor = Theme.Ink; StartPosition = FormStartPosition.Manual;
         Screen target = Screen.FromPoint(Cursor.Position);
         var area = target.WorkingArea;
-        ClientSize = new Size(Math.Min(P(1120), area.Width - P(24)), Math.Min(P(710), area.Height - P(60)));
-        MinimumSize = SizeFromClientSize(new Size(Math.Min(P(980), ClientSize.Width), Math.Min(P(560), ClientSize.Height)));
+        ClientSize = new Size(Math.Min(P(1000), area.Width - P(24)), Math.Min(P(730), area.Height - P(60)));
+        MinimumSize = SizeFromClientSize(new Size(Math.Min(P(830), ClientSize.Width), Math.Min(P(540), ClientSize.Height)));
         Location = new Point(Math.Max(area.X, area.X + (area.Width - Width) / 2), Math.Max(area.Y, area.Y + (area.Height - Height) / 2));
         InitLanding(); BuildShell();
         BuildDevices(pages[0]); BuildSettings(pages[1]); BuildUpdates(pages[UpdatePageIndex]); BuildTuning(pages[TunePageIndex]);
@@ -112,10 +115,17 @@ internal sealed partial class AudioPanel : Form
         ratingTimer.Tick+=delegate { SaveSliders(); };
         timer.Interval = hidden ? 420 : 60; timer.Tick += OnTick; timer.Start();
         Theme.Changed += OnThemeChanged;
-        VisibleChanged += delegate { timer.Interval = Visible ? 60 : 420; };
-        FormClosing += (s, e) => { SaveSliders(); if (!closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        VisibleChanged += delegate { UpdateTimer(); };
+        Activated+=delegate {
+            if (built && !closing && !switching && hasSnapshot) bus.Publish(ScanReason.Poll);
+        };
+        SizeChanged += delegate { UpdateTimer(); };
+        FormClosing += (s, e) => { SaveSliders(); if (!closing && (e.CloseReason==CloseReason.UserClosing || e.CloseReason==CloseReason.None)) { e.Cancel = true; Hide(); } };
         FormClosed += (s, e) => {
-            hints.Dispose(); ratingTimer.Dispose(); CancelTuningJob(); StopLanding(); landingTimer.Dispose(); Theme.Changed -= OnThemeChanged; timer.Stop(); bus.Wake -= WakeScanner; scanTimer.Dispose(); events.Dispose(); if (overlay != null) overlay.Dispose(); foreach (var peak in peaks) peak.Dispose();
+            foreach (var writer in writers) if (writer!=null) writer.Dispose();
+            if (tuneWriter!=null) tuneWriter.Dispose();
+            if (quick!=null) quick.Dispose();
+            hints.Dispose(); ratingTimer.Dispose(); CancelTuningJob(); StopLanding(); landingTimer.Dispose(); Theme.Changed -= OnThemeChanged; timer.Stop(); bus.Wake -= WakeScanner; scanTimer.Dispose(); events.Dispose(); if (overlay != null) overlay.Dispose(); peakReader.Dispose();
             if (hotOut) UnregisterHotKey(window, 1);
             if (hotMic) UnregisterHotKey(window, 2);
             if (undoKey!=Keys.None) UnregisterHotKey(window, 3);
@@ -123,12 +133,27 @@ internal sealed partial class AudioPanel : Form
         };
     }
 
-    public void Open() { Show(); WindowState = FormWindowState.Normal; Activate(); bus.Publish(ScanReason.Refresh); }
+    bool PanelVisible { get { return Visible && WindowState!=FormWindowState.Minimized; } }
+    void UpdateTimer()
+    {
+        if (!PanelVisible || rail.Index!=0) peakReader.Pause();
+        int interval=PanelVisible ? 60 : 360;
+        if (timer.Interval!=interval) timer.Interval=interval;
+    }
+    public void Open()
+    {
+        Show(); WindowState=FormWindowState.Normal; Activate();
+        if (hasSnapshot) {
+            if (rail.Index==0) { UpdateSummary(); LayoutDevices(pages[0]); }
+            RefreshLevels();
+        }
+        bus.Publish(ScanReason.Refresh);
+    }
 
     void BuildShell()
     {
-        rail = new NavRail { Version = UpdateCheck.InstalledVersion.ToString(3) };
-        rail.Add("", "设备"); rail.Add("", "切换与设置"); rail.Add("","声音调优"); rail.Add("", "更新");
+        rail = new NavRail();
+        rail.Add("设备"); rail.Add("设置"); rail.Add("调音"); rail.Add("更新");
         rail.IndexChanged += delegate { ShowPage(rail.Index); };
         Controls.Add(rail);
         pages = new Surface[4];
@@ -137,22 +162,27 @@ internal sealed partial class AudioPanel : Form
     }
     void ShowPage(int index)
     {
-        if (built) SaveSliders();
+        if (built) { SaveSliders(); UpdateTimer(); }
         for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == index;
         if (index == UpdatePageIndex) { rail.Badge(UpdatePageIndex, false); if (updates != null) updates.Visit(); }
         if (index!=TunePageIndex) CancelTuningJob();
-        if (built && index==TunePageIndex) { rail.Badge(TunePageIndex,false); RefreshTuningPage(); }
-        if (built && index == 0) RefreshLevels();
+        if (built && index==TunePageIndex) {
+            rail.Badge(TunePageIndex,false); RefreshTuningPage(); bus.Publish(ScanReason.Poll);
+        }
+        if (built && index==0) { UpdateSummary(); LayoutDevices(pages[0]); RefreshLevels(); }
     }
     void LayoutAll()
     {
         if (!built) return;
         SuspendLayout();
-        int railWidth = P(208), w = ClientSize.Width, h = ClientSize.Height;
-        rail.SetBounds(0, 0, railWidth, h);
-        foreach (var page in pages) page.SetBounds(railWidth,0,Math.Max(0,w-railWidth),Math.Max(0,h-P(48)));
-        status.SetBounds(railWidth+P(24),h-P(42),Math.Max(0,w-railWidth-P(206)),P(34));
-        historyButton.SetBounds(w-P(168),h-P(42),P(142),P(33));
+        int w=ClientSize.Width,h=ClientSize.Height,top=P(48),foot=P(44);
+        rail.SetBounds(0,0,Math.Max(0,w-P(350)),top);
+        findButton.SetBounds(w-P(348),P(7),P(120),P(34));
+        mixerButton.SetBounds(w-P(227),P(7),P(124),P(34));
+        refreshButton.SetBounds(w-P(102),P(7),P(88),P(34));
+        foreach (var page in pages) page.SetBounds(0,top,Math.Max(0,w),Math.Max(0,h-top-foot));
+        status.SetBounds(P(24),h-foot,Math.Max(0,w-P(170)),foot);
+        historyButton.SetBounds(w-P(128),h-foot+P(5),P(115),P(34));
         LayoutDevices(pages[0]); LayoutSettings(pages[1]); LayoutTuning(pages[TunePageIndex]);
         ResumeLayout(false);
     }
@@ -161,12 +191,28 @@ internal sealed partial class AudioPanel : Form
         if (key>= (Keys.Control|Keys.D1) && key<=(Keys.Control|Keys.D4)) {
             rail.Index=(int)key-(int)(Keys.Control|Keys.D1); return true;
         }
-        if (key==Keys.F5) { bus.Publish(ScanReason.Refresh); return true; }
+        if (key==Keys.F5) { if (!refreshing) RequestRefresh(); return true; }
         if (key==Keys.Escape && tuningJob!=null) { CancelTuningJob(); return true; }
         return base.ProcessCmdKey(ref msg,key);
     }
     protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutAll(); }
-    protected override void OnDpiChanged(DpiChangedEventArgs e) { base.OnDpiChanged(e); LayoutAll(); Invalidate(true); }
+    protected override void ScaleWindow(float ratio,Rectangle rect)
+    {
+        MinimumSize=Size.Empty;
+        Font=Theme.Face(this,9f);
+        if (outputBox!=null && inputBox!=null) outputBox.Font=inputBox.Font=Theme.Face(this,10f);
+        var area=Screen.FromRectangle(rect).WorkingArea;
+        if (WindowState==FormWindowState.Normal) {
+            rect.Width=Math.Min(area.Width,rect.Width); rect.Height=Math.Min(area.Height,rect.Height);
+        }
+        Bounds=rect;
+        int frameW=Width-ClientSize.Width,frameH=Height-ClientSize.Height;
+        MinimumSize=new Size(Math.Min(area.Width,P(830)+frameW),Math.Min(area.Height,P(540)+frameH));
+        if (!built) return;
+        LayoutAll();
+        if (rail.Index==TunePageIndex) RefreshTuneActions();
+        SetStatus(status.Text,status.Role);
+    }
 
     void BuildTray()
     {
@@ -175,22 +221,22 @@ internal sealed partial class AudioPanel : Form
         {
             menu.Items.Clear(); bus.Publish(ScanReason.Refresh); ThemedMenu.Apply(menu);
             menu.Items.Add("打开音频面板", null, (o, a) => Open());
-            var picks = OutputCycle();
+            var picks = ports[0].Where(v=>v.Available).ToList();
             if (picks.Count > 0) menu.Items.Add(new ToolStripSeparator());
             foreach (var p in picks)
             {
-                AudioItem item = p;
-                var mi = (ToolStripMenuItem)menu.Items.Add("切到 " + p.Name, null, (o, a) => Act(() => SetDefault(item)));
-                mi.Checked = Same(p.Id, defaultOut);
+                AudioItem item=p.Port;
+                var mi=(ToolStripMenuItem)menu.Items.Add(p.Title.Replace("&","&&"),null,(o,a)=>SetDefault(item));
+                mi.Checked=Same(item.Id,defaultOut);
             }
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("默认话筒静音 / 取消静音", null, (o, a) => Act(ToggleDefaultMic));
+            menu.Items.Add("麦克风静音或取消静音", null, (o, a) => ToggleDefaultMic());
             var undo=(ToolStripMenuItem)menu.Items.Add("撤销最近自动切换", null, (o, a) => Act(() => UndoRoute("托盘")));
             undo.ShortcutKeyDisplayString=UndoShortcut;
             if (pendingRoute != null && clock.ElapsedMilliseconds < offerUntil)
-                menu.Items.Add("执行建议 · " + pendingRoute.Evidence.Winner().Name, null, (o,a) => Act(AcceptOffer));
-            menu.Items.Add("活动时间线…", null, (o, a) => Act(ShowDecisions,false));
-            menu.Items.Add("退出", null, (o, a) => { closing = true; Close(); });
+                menu.Items.Add("切换到 " + pendingRoute.Evidence.Winner().Name, null, (o,a) => Act(AcceptOffer));
+            menu.Items.Add("切换记录…", null, (o, a) => Act(ShowDecisions,false));
+            menu.Items.Add("退出", null, (o, a) => { if (switching) { exitAfterSwitch=true; switchQueue.Clear(); } else { closing=true; Close(); } });
             // WinForms pre-cancels Opening when a dynamic menu starts empty.
             opening.Cancel=false;
         };
@@ -199,47 +245,40 @@ internal sealed partial class AudioPanel : Form
     }
 
     QuickPanel quick;
-    // Left click on the tray icon opens a small panel; the full window stays one click further.
-    void QuickAction(string id,Action change)
-    {
-        var panel=quick;
-        if (panel==null || panel.IsDisposed || id==null) return;
-        try {
-            if (!Same(audio.Default(0,1),id)) { panel.Close(); Fail("默认输出已变化，请重新打开快捷面板"); return; }
-            Act(change,false);
-            if (!panel.IsDisposed) panel.Sync(audio.Level(id),audio.Muted(id));
-        } catch(Exception error) { panel.Close(); Fail(error.Message); }
-    }
+    string[] MainRoutes() { return new[]{defaultOut,defaultIn}; }
+    string[] CallRoutes() { return new[]{expectedOutputs==null ? null : expectedOutputs[2],expectedInputs==null ? null : expectedInputs[2]}; }
+
     void ShowQuick()
     {
         if (QuickPanel.JustClosed) return;
-        if (quick != null && !quick.IsDisposed) { quick.Close(); return; }
+        if (quick!=null && !quick.IsDisposed) { quick.Close(); return; }
         if (!hasSnapshot) { Open(); return; }
-        try
-        {
-            string id = audio.Default(0,1);
-            var current = id == null ? null : groups.FirstOrDefault(g => ContainsId(g.Outputs,id));
-            string name = current == null ? "默认输出" : current.Name;
-            var panel = new QuickPanel(OutputCycle(),p => current != null && ContainsId(current.Outputs,p.Id),
-                id == null ? -1 : audio.Level(id),id != null && audio.Muted(id),
-                p => Act(() => SetDefault(p)),
-                n => QuickAction(id,() => {
-                    quietUntil = clock.ElapsedMilliseconds + 30000;
-                    if (ramp != null && Same(ramp.Endpoint,id)) StopLanding();
-                    audio.SetLevel(id,n);
-                }),
-                () => QuickAction(id,() => Toggle(new AudioItem { Id = id, Flow = 0, Name = name })),
+        try {
+            var panel=new QuickPanel(ports,MainRoutes(),CallRoutes(),SetDefault,
+                row=>{ Open(); Act(()=>InspectPort(row),false); },
+                (flow,n,dragging)=>ChangeLevel(flow,n,dragging),
+                flow=>writers[flow].Flush(),
+                SetCurrentMute,
                 Open);
-            panel.FormClosed += delegate { if (quick == panel) quick = null; };
-            quick = panel; panel.Display();
-        }
-        catch (Exception e) { Fail(e.Message); }
+            panel.FormClosed+=delegate {
+                if (quick==panel) quick=null;
+                foreach(var writer in writers) writer.Flush();
+                if (!IsDisposed && Visible && rail.Index==0) RefreshLevels();
+            };
+            quick=panel; panel.Display();
+            RefreshLevels(); bus.Publish(ScanReason.Refresh);
+        } catch (Exception error) { Fail(error.Message); }
     }
 
     // Endpoint events wake the scan scheduler independently of the tray polling interval.
     void OnTick(object sender, EventArgs e)
     {
         long now = clock.ElapsedMilliseconds;
+        if (!switching && now>=checkRolesAt) {
+            long through=Math.Max(watchUntil[0],watchUntil[1]);
+            checkRolesAt=through>now+1100 ? now+1100 : Int64.MaxValue;
+            if (now<through && !gate.Running && !gate.Pending) bus.Publish(ScanReason.Poll);
+        }
         if (preferNew && hasSnapshot && now>=nextPoll) {
             var current=SceneContext.ForegroundWindow();
             if (current!=foregroundWindow) {
@@ -247,7 +286,7 @@ internal sealed partial class AudioPanel : Form
                 foregroundDue=current==Handle ? Int64.MaxValue : Math.Max(lastForegroundScan+3000,now+750);
             }
         }
-        if ((now>=nextScan || (preferNew && (now>=foregroundDue || now>=scenes.NextCheck))) && !gate.Running && !gate.Pending)
+        if ((now>=nextScan || (preferNew && !incomplete && lastScanError==null && (now>=foregroundDue || now>=scenes.NextCheck))) && !gate.Running && !gate.Pending)
         {
             nextScan = long.MaxValue;
             foregroundDue=Int64.MaxValue; lastForegroundScan=now;
@@ -257,7 +296,7 @@ internal sealed partial class AudioPanel : Form
         {
             nextPoll = now + 420;
             if (pendingRoute!=null && now>=offerUntil) { pendingRoute=null; RefreshSmartSettings(); }
-            if (Visible && now>=updateSummaryAt) { updateSummaryAt=now+950; UpdateSummary(); }
+            if (PanelVisible && now>=updateSummaryAt) { updateSummaryAt=now+950; UpdateSummary(); }
             try { LearnIfDue(); } catch (Exception error) { Fail(error.Message); }
             if (now >= nextJournalCleanup)
             {
@@ -265,10 +304,19 @@ internal sealed partial class AudioPanel : Form
                 try { journal.Records(); } catch (Exception error) { Fail("决策记录无法读取 · " + error.Message); }
             }
             if (openEvent.WaitOne(0)) Open();
-            if (statusUntil != 0 && now >= statusUntil) { statusUntil = 0; SetStatus(hint, Tone.Muted); }
-            if (!gate.Running && Visible && rail.Index == 0 && now >= nextView && !volume[0].Dragging && !volume[1].Dragging) { nextView = now + 1800; RefreshLevels(); }
+            if (!switching && statusUntil != 0 && now >= statusUntil) { statusUntil = 0; SetStatus(hint, Tone.Muted); }
+            if (now>=nextView && (PanelVisible || quick!=null)) {
+                nextView=now+650;
+                if ((PanelVisible && rail.Index==0) || quick!=null) RefreshLevels();
+                if (PanelVisible && rail.Index==TunePageIndex) {
+                    ReadTuneLevel();
+                    if (now>=nextTunePoll && !gate.Pending && !gate.Running && tuningJob==null && !switching) {
+                        nextTunePoll=now+2000; bus.Publish(ScanReason.Poll);
+                    }
+                }
+            }
         }
-        if (Visible && WindowState != FormWindowState.Minimized && rail.Index == 0 && !busy) FeedMeters();
+        if (PanelVisible && rail.Index == 0 && !busy) FeedMeters();
     }
 
     // Endpoint callbacks only post a wakeup. All scheduling state belongs to the window thread.
@@ -286,6 +334,7 @@ internal sealed partial class AudioPanel : Form
         long since;
         string[] dirty;
         ScanReason batch = bus.Drain(out since,out dirty);
+        discoverySchedule.Notify(now,batch);
         if (dirty==null) fullScan=true; else pendingIds.UnionWith(dirty);
         if (pendingReasons == ScanReason.None && batch != ScanReason.None) pendingSince = since;
         pendingReasons |= batch;
@@ -296,12 +345,12 @@ internal sealed partial class AudioPanel : Form
                 historyWarm=Task.Run((Action)WarmHistory);
         }
         else if (batch != ScanReason.None) gate.Refresh(now);
-        if (gate.Running || !gate.Pending) return;
+        if (switching || gate.Running || !gate.Pending) return;
         if (gate.TryBegin(now))
         {
             var reasons = pendingReasons;
             pendingReasons = ScanReason.None;
-            var ids=fullScan ? null : pendingIds.ToArray();
+            var ids=fullScan || now>=discoverySchedule.Due ? null : pendingIds.ToArray();
             pendingIds.Clear(); fullScan=false;
             RunScan(reasons,pendingSince,ids);
         }
@@ -315,7 +364,8 @@ internal sealed partial class AudioPanel : Form
     }
     async void RunScan(ScanReason reasons,long since,string[] ids)
     {
-        long revision = actionRevision;
+        long revision=actionRevision,startedAt=clock.ElapsedMilliseconds;
+        bool reliable=false;
         try
         {
             foregroundDue=Int64.MaxValue;
@@ -331,16 +381,26 @@ internal sealed partial class AudioPanel : Form
                 snap=await Task.Run(()=>TakeSnapshot(ids));
                 snap.ScanStart=scanStart;
             }
+            reliable=!snap.Incomplete;
             if (historyWarm!=null) await historyWarm;
             if (closing || IsDisposed) return;
             PumpScanner(); // Pick up hardware changes that arrived while Windows was enumerating.
-            if ((pendingReasons & Hardware) != 0) { pendingReasons |= reasons; pendingSince = since; }
-            else if (revision == actionRevision) Apply(snap,reasons,since);
+            if ((pendingReasons & Hardware)!=0) {
+                // Keep useful inventory visible under a continuous property
+                // storm without acting on a superseded capability snapshot.
+                if (revision==actionRevision && (!hasSnapshot || clock.ElapsedMilliseconds-lastPresented>1500)) {
+                    snap.Superseded=snap.Incomplete=true; snap.Signals.Unknown=true;
+                    Apply(snap,reasons,since); lastPresented=clock.ElapsedMilliseconds;
+                }
+                pendingReasons|=reasons; pendingSince=since;
+            }
+            else if (revision==actionRevision) { Apply(snap,reasons,since); lastPresented=clock.ElapsedMilliseconds; }
             else { pendingReasons |= reasons; pendingSince = since; bus.Publish(ScanReason.Refresh); }
         }
-        catch (Exception e) { if (!closing && !IsDisposed) ScanFailed(e); }
+        catch (Exception e) { reliable=false; if (!closing && !IsDisposed) ScanFailed(e); }
         finally
         {
+            discoverySchedule.Complete(startedAt,clock.ElapsedMilliseconds,ids==null,reliable,events.Registered);
             gate.End();
             if (!closing && !IsDisposed) { nextScan = NextScanAt(); PumpScanner(); }
         }
@@ -356,8 +416,11 @@ internal sealed partial class AudioPanel : Form
     {
         if (IsDisposed || !built) return;
         BackColor = Theme.Window; ForeColor = Theme.Ink;
-        foreach (var page in pages) page.BackColor = Theme.Window;
-        devices.BackColor = Theme.Window;
+        foreach (var page in pages) page.BackColor=Theme.Window;
+        foreach (var item in block) item.BackColor=Theme.Surface;
+        pages[0].BackColor=pages[TunePageIndex].BackColor=Theme.Surface;
+        foreach(var item in tuneCards) item.BackColor=Theme.Surface;
+        foreach(var list in lists) list.Restyle();
         filterList.ForeColor=Theme.Ink; filterList.Restyle();
         Chrome(); Invalidate(true);
     }

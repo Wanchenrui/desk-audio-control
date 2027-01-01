@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 // Searchable list of the measured presets. Folding punctuation lets "wh1000xm4" find "WH-1000XM4".
-internal sealed class ModelPicker : Form
+internal sealed class ModelPicker : DpiWindow
 {
     sealed class Row { public EqPreset Preset; public string Key; }
     sealed class SmoothList : ListBox { public SmoothList() { DoubleBuffered = true; } }
@@ -28,17 +28,17 @@ internal sealed class ModelPicker : Form
     int P(float v) { return Theme.Px(this, v); }
     static string Fold(string text) { return Regex.Replace((text ?? "").ToLowerInvariant(), "[^a-z0-9]", ""); }
 
-    public ModelPicker(EqPreset[] catalog, EqPreset current)
+    public ModelPicker(EqPreset[] catalog, EqPreset current,Control owner=null) : base(owner)
     {
         all = catalog.Select(p => new Row { Preset = p, Key = Fold(p.Model) }).ToList();
         focus = current;
-        Text = "选择实物型号"; Font = Theme.Face(9f); BackColor = Theme.Window; ForeColor = Theme.Ink;
+        Text = "选择实物型号"; Font = Theme.Face(this,9f); BackColor = Theme.Window; ForeColor = Theme.Ink;
         AutoScaleMode = AutoScaleMode.None; FormBorderStyle = FormBorderStyle.FixedDialog; KeyPreview = true;
         MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(P(520), P(570));
         int pad = P(20), w = ClientSize.Width - 2 * pad, gap = P(8), tab = P(104);
         search.BorderStyle = BorderStyle.FixedSingle; search.BackColor = Theme.Surface; search.ForeColor = Theme.Ink;
-        search.Font = Theme.Face(10f); search.AccessibleName = "搜索型号"; search.SetBounds(pad, P(18), w, P(30));
+        search.Font = Theme.Face(this,10f); search.AccessibleName = "搜索型号"; search.SetBounds(pad, P(18), w, P(30));
         search.HandleCreated += delegate { SendMessage(search.Handle, 0x1501, new IntPtr(1), "输入型号，例如 WH-1000XM4"); };
         search.TextChanged += delegate { Refilter(); };
         string[] names = { "全部", "头戴式", "入耳式" };
@@ -128,8 +128,8 @@ internal sealed class ModelPicker : Form
         var box = Rectangle.Round(cell);
         var preset = shown[e.Index].Preset;
         string tag = preset.Category == "in-ear" ? "入耳式" : "头戴式";
-        int tagW = Theme.Measure(tag, Theme.Face(8.5f)) + (int)(16 * k);
-        Theme.Draw(g, tag, Theme.Face(8.5f), new Rectangle(box.Right - tagW, box.Y, tagW - (int)(8 * k), box.Height), Theme.Muted, TextFormatFlags.Right);
-        Theme.Draw(g, preset.Model, Theme.Face(9.5f, on ? FontStyle.Bold : FontStyle.Regular), new Rectangle(box.X + (int)(10 * k), box.Y, Math.Max(0, box.Width - tagW - (int)(14 * k)), box.Height), on ? Theme.Accent : Theme.Ink, TextFormatFlags.Left);
+        int tagW = Theme.Measure(tag, Theme.Face(this,8.5f)) + (int)(16 * k);
+        Theme.Draw(g, tag, Theme.Face(this,8.5f), new Rectangle(box.Right - tagW, box.Y, tagW - (int)(8 * k), box.Height), Theme.Muted, TextFormatFlags.Right);
+        Theme.Draw(g, preset.Model, Theme.Face(this,9.5f, on ? FontStyle.Bold : FontStyle.Regular), new Rectangle(box.X + (int)(10 * k), box.Y, Math.Max(0, box.Width - tagW - (int)(14 * k)), box.Height), on ? Theme.Accent : Theme.Ink, TextFormatFlags.Left);
     }
 }

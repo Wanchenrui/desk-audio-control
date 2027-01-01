@@ -42,6 +42,36 @@ internal sealed partial class AudioPanel
     {
         return a != null && b != null && a.SequenceEqual(b,StringComparer.OrdinalIgnoreCase);
     }
+    // Windows reports IDs, not whether the user wants calls to follow.
+    // Persist an explicit pin so visiting the call device temporarily
+    // cannot silently merge independent routes on the next switch.
+    readonly string[] fixedCalls={LocalSettings.Get("FixedCall/0"),LocalSettings.Get("FixedCall/1")};
+    bool FollowsDefault(int flow,string[] roles)
+    {
+        return roles!=null && roles[1]!=null && Same(roles[1],roles[2]) && !Same(roles[2],fixedCalls[flow]);
+    }
+    void SetCallPin(int flow,string id)
+    {
+        if (Same(fixedCalls[flow],id)) return;
+        fixedCalls[flow]=id;
+        try { LocalSettings.Put("FixedCall/"+flow,id); }
+        catch (Exception error) { Fail("这次通话设置仅本次运行有效。"+error.Message); }
+    }
+    void RememberCall(int flow,RouteScope scope,string[] before,string[] applied)
+    {
+        if (scope==RouteScope.Calls) SetCallPin(flow,applied[2]);
+        else if (scope!=RouteScope.Default) SetCallPin(flow,null);
+        else if (Same(applied[1],applied[2]) && applied[2]!=null && Same(before[2],applied[2]) && !Same(before[1],before[2]))
+            SetCallPin(flow,applied[2]);
+        else if (fixedCalls[flow]!=null && !Same(fixedCalls[flow],applied[2])) SetCallPin(flow,null);
+    }
+    void ReconcileCallPins(Snapshot snapshot)
+    {
+        for(int flow=0;flow<2;flow++) {
+            var roles=flow==0 ? snapshot.Outputs : snapshot.Inputs;
+            if (fixedCalls[flow]!=null && roles[2]!=null && !Same(roles[2],fixedCalls[flow])) SetCallPin(flow,null);
+        }
+    }
     static string[] Three(string id) { return new[] { id,id,id }; }
 
     void Activity(string source,string devices,string reason,string result,Snapshot batch=null)
@@ -49,7 +79,7 @@ internal sealed partial class AudioPanel
         var entry = DecisionRecord.Create(source,devices,reason,result);
         entry.Scene = scenes.Current;
         if (batch!=null) { batch.Notes.Add(entry); return; }
-        try { journal.Add(entry); } catch (Exception error) { Fail("活动时间线 · " + error.Message); }
+        try { journal.Add(entry); } catch (Exception error) { Fail("切换记录 · " + error.Message); }
     }
 
     static Dictionary<string,string> Connections(List<SmartGroup> devices)
@@ -86,7 +116,7 @@ internal sealed partial class AudioPanel
         catch (Exception error) { Fail(error.Message); }
     }
 
-    void RecordChoice(string source,string id,string previous)
+    void RecordChoice(string source,string id,string previous,long? latency=null)
     {
         selectedPort=id; selectedUntil=clock.ElapsedMilliseconds+30000;
         var g = groups.FirstOrDefault(x => ContainsId(x.Outputs,id));
@@ -98,7 +128,8 @@ internal sealed partial class AudioPanel
             journal.Add(correction);
         }
         if (Same(previous,id)) { Activity(source,g==null ? "默认输出" : g.Name,"仅默认角色变化，未计入偏好","role"); return; }
-        var row = DecisionRecord.Create(source,g == null ? "默认输出" : g.Name,"默认输出角色变化","manual");
+        var row = DecisionRecord.Create(source,g == null ? "默认输出" : NameFor(id,0),"默认输出已更改","manual");
+        row.LatencyMs=latency;
         row.DeviceKey = g == null ? null : g.Key; row.Scene = scenes.Current;
         row.Target=id;
         TrackChoice(row);
@@ -178,6 +209,8 @@ internal sealed partial class AudioPanel
                 try
                 {
                     if (guard.Code=="virtual_monitor") throw new InvalidOperationException("虚拟输入正在使用，保留现有蓝牙话筒角色");
+                    if (ContainsId(g.Inputs,snap.Inputs[2]) && !FollowsDefault(1,snap.Inputs))
+                        throw new InvalidOperationException("通话已单独指定蓝牙麦克风，保留当前设备");
                     inputs = BluetoothPlan.InputTargets(g,snap.Inputs,IndependentMic(snap));
                     evidence.PairCurrentInput = inputs != null;
                     if (inputs!=null) {
@@ -202,6 +235,7 @@ internal sealed partial class AudioPanel
         if (best != null) { row.Target = best.Id; row.DeviceKey = best.Key; }
         if (skip != null) return row;
         row.Before = snap.Outputs;
+        row.After = EndpointView.Targets(row.Before,row.Target,RouteScope.Default,fixedCalls[0]);
         row.InputBefore = inputs == null ? null : snap.Inputs;
         row.InputAfter = inputs;
         return row;
@@ -244,6 +278,8 @@ internal sealed partial class AudioPanel
 
     void AcceptOffer()
     {
+        cycleRead=null;
+        if (switching) throw new InvalidOperationException("请等当前设备切换完成。");
         var offer = pendingRoute;
         pendingRoute = null;
         RefreshSmartSettings();
@@ -297,7 +333,7 @@ internal sealed partial class AudioPanel
     }
     void ExecuteRoute(DecisionRecord intent,string[] inputRoles,long since)
     {
-        var targets = Three(intent.Target);
+        var targets = intent.After ?? Three(intent.Target);
         bool writing = false;
         VolumeChange volumeChange=null;
         try
@@ -335,16 +371,22 @@ internal sealed partial class AudioPanel
         }
         actionRevision++; pendingRoute = null;
         defaultOut = intent.Target; expectedOutputs = targets;
-        if (intent.InputAfter != null) { expectedInputs = intent.InputAfter; defaultIn = expectedInputs[1]; }
+        RememberCall(0,RouteScope.Default,intent.Before,targets);
+        WatchSwitch(0,intent.Before[1],targets);
+        if (intent.InputAfter!=null) {
+            expectedInputs=intent.InputAfter; defaultIn=expectedInputs[1];
+            RememberCall(1,RouteScope.Default,intent.InputBefore,intent.InputAfter);
+            WatchSwitch(1,null,intent.InputAfter);
+        }
         quietUntil = clock.ElapsedMilliseconds + 30000;
         var done = DecisionRecord.Create(intent.Source,intent.Candidates,intent.Reason,"applied");
-        if (volumeChange!=null) done.Reason+=" · "+rampPlan.Reason+"，目标 "+rampPlan.Target+"%";
+        if (volumeChange!=null) done.Reason+=" · "+volumeChange.Plan.Reason+"，目标 "+volumeChange.Plan.Target+"%";
         done.Timing = intent.Timing; done.LatencyMs = intent.Timing.ReadbackMs;
         done.Related = intent.Id; done.Target = intent.Target; done.DeviceKey = intent.DeviceKey; done.Scene = intent.Scene;
-        done.Before = intent.Before; done.InputBefore = intent.InputBefore; done.InputAfter = intent.InputAfter; done.Evidence = intent.Evidence;
+        done.Before = intent.Before; done.After = targets; done.InputBefore = intent.InputBefore; done.InputAfter = intent.InputAfter; done.Evidence = intent.Evidence;
         BeginFade(volumeChange);
         TrackChoice(done);
         var best = done.Evidence.Winner();
-        if (best.Level != 3) ShowRoute(best.Name,done.Target,true);
+        if (best.Level != 3) ShowRoute(NameFor(done.Target,0),done.Target,true);
     }
 }

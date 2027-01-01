@@ -15,7 +15,8 @@ public sealed class AudioItem
 
 public static class AudioCore
 {
-    const uint Active = 1;
+    const uint Active = 1, Disabled = 2, NotPresent = 4, Unplugged = 8;
+    const uint InactiveMask=Disabled|NotPresent|Unplugged;
     const int NotFound = unchecked((int)0x80070490);
     static readonly Key FriendlyName = new Key("A45C254E-DF1C-4EFD-8020-67D146A850E0", 14);
     static readonly Key InterfaceName = new Key("026E516E-B814-414B-83CD-856D6FEF4822", 2);
@@ -146,31 +147,59 @@ public static class AudioCore
         try { return value.Vt == 31 ? Marshal.PtrToStringUni(value.Value) : ""; }
         finally { PropVariantClear(ref value); }
     }
-    static AudioItem Describe(IDevice dev, int flow)
+    internal static bool DeviceReadError(Exception error)
+    {
+        return error is COMException || error is InvalidComObjectException || error is InvalidCastException ||
+            error is UnauthorizedAccessException || error is System.Security.SecurityException ||
+            error is System.IO.IOException || error is ArgumentException;
+    }
+    static AudioItem Describe(IDevice dev, int flow, Action incomplete,bool inactive=false)
     {
         string id;
         uint state;
         dev.GetId(out id);
         dev.GetState(out state);
-        IStore store;
-        dev.OpenPropertyStore(0, out store);
+        if (inactive ? !InactiveState(state) : state!=Active) return null;
+        var item = new AudioItem { Id=id, Name=id, Flow=flow, State=(int)state };
+        if (inactive && state==NotPresent) {
+            string label=AudioDiscovery.StoredName(item);
+            if (!String.IsNullOrEmpty(label)) { item.Name=label; return item; }
+        }
+        IStore store = null;
         try
         {
+            dev.OpenPropertyStore(0, out store);
             string name = ReadText(store, FriendlyName);
-            int rate;
-            int channels=ReadFormat(store,out rate);
-            return new AudioItem { Id = id, Name = String.IsNullOrEmpty(name) ? id : name,
-                Bus = ReadText(store, InterfaceName), Flow = flow, State = (int)state, Channels = channels, MixRate=rate };
+            if (!String.IsNullOrWhiteSpace(name)) item.Name = name;
+            if (inactive) {
+                if (item.Name==id && incomplete!=null) incomplete();
+                return item;
+            }
+            item.Channels = ReadFormat(store,out item.MixRate,incomplete);
+            item.Bus = ReadText(store, InterfaceName);
+        }
+        catch (Exception error)
+        {
+            // A newly active driver may expose its ID before the property store.
+            // Keep that endpoint in the panel, but do not trust a partial inventory.
+            if (incomplete==null || !DeviceReadError(error)) throw;
+            if (inactive && state!=NotPresent) item.Name=AudioDiscovery.StoredName(item) ?? id;
+            if (!inactive || item.Name==id) incomplete();
         }
         finally { Release(store); }
+        return item;
     }
-    static int ReadFormat(IStore store,out int rate)
+    static int ReadFormat(IStore store,out int rate, Action incomplete)
     {
         rate=0;
         Key key = DeviceFormat;
         Variant value;
         try { store.GetValue(ref key,out value); }
-        catch (COMException) { return 0; }
+        catch (COMException error)
+        {
+            if (incomplete!=null && error.ErrorCode!=NotFound) incomplete();
+            return 0;
+        }
         try
         {
             // VT_BLOB contains a DWORD byte length and an aligned pointer to WAVEFORMATEX.
@@ -180,7 +209,7 @@ public static class AudioCore
         }
         finally { PropVariantClear(ref value); }
     }
-    internal static AudioItem ReadActive(string id)
+    internal static AudioItem ReadActive(string id, Action incomplete=null)
     {
         var en=(IEnum)new MMEnumerator(); IDevice dev=null;
         try {
@@ -188,34 +217,73 @@ public static class AudioCore
             uint state; dev.GetState(out state);
             if (state!=Active) return null;
             int flow; ((IEndpoint)dev).GetDataFlow(out flow);
-            return Describe(dev,flow);
+            return Describe(dev,flow,incomplete);
         } catch (COMException error) { if (error.ErrorCode==NotFound) return null; throw; }
         finally { Release(dev); Release(en); }
     }
     public static List<AudioItem> List(int flow)
     {
-        CheckFlow(flow);
+        // Callers checking live capture/playback before a switch require strict reads.
+        return ReadInventory(flow,null);
+    }
+    internal static List<AudioItem> CollectActive(uint count, Func<uint,AudioItem> read, Action incomplete)
+    {
+        return Collect(count,read,incomplete,false);
+    }
+    static bool InactiveState(uint state) { return state==Disabled || state==NotPresent || state==Unplugged; }
+    internal static List<AudioItem> CollectInactive(uint count, Func<uint,AudioItem> read, Action incomplete)
+    {
+        return Collect(count,read,incomplete,true);
+    }
+    static List<AudioItem> Collect(uint count, Func<uint,AudioItem> read, Action incomplete,bool inactive)
+    {
         var list = new List<AudioItem>();
+        for (uint n=0; n<count; n++)
+        {
+            try
+            {
+                var item = read(n);
+                if (item!=null && (inactive ? InactiveState((uint)item.State) : item.State==Active)) list.Add(item);
+            }
+            catch (Exception error)
+            {
+                if (incomplete!=null && DeviceReadError(error)) incomplete();
+                else if (!(error is COMException) || error.HResult!=NotFound) throw;
+            }
+        }
+        return list;
+    }
+    internal static List<AudioItem> ReadInventory(int flow, Action incomplete)
+    {
+        return Inventory(flow,incomplete,false);
+    }
+    // A separate, on-demand query. No device activation, topology inspection,
+    // default-role reads, automatic choices or caching for inactive endpoints.
+    internal static List<AudioItem> ReadInactive(int flow,Action incomplete)
+    {
+        return Inventory(flow,incomplete,true);
+    }
+    static List<AudioItem> Inventory(int flow,Action incomplete,bool inactive)
+    {
+        CheckFlow(flow);
         var en = (IEnum)new MMEnumerator();
         ICollection collection = null;
         try
         {
-            en.EnumAudioEndpoints(flow, Active, out collection);
+            en.EnumAudioEndpoints(flow, inactive ? InactiveMask : Active, out collection);
             uint count;
             collection.GetCount(out count);
-            for (uint n = 0; n < count; n++)
+            Func<uint,AudioItem> read=n =>
             {
                 IDevice dev = null;
                 try
                 {
                     collection.Item(n, out dev);
-                    var item = Describe(dev, flow);
-                    if (item.State == Active) list.Add(item);
+                    return Describe(dev, flow, incomplete,inactive);
                 }
-                catch (COMException ex) { if (ex.ErrorCode != NotFound) throw; }
                 finally { Release(dev); }
-            }
-            return list;
+            };
+            return inactive ? CollectInactive(count,read,incomplete) : CollectActive(count,read,incomplete);
         }
         finally { Release(collection); Release(en); }
     }
@@ -279,31 +347,44 @@ public static class AudioCore
         finally { Release(en); }
     }
 
+    static void CheckRouteEndpoints(IEnum en, string[] targets, int flow)
+    {
+        foreach (string target in System.Linq.Enumerable.Distinct(targets,StringComparer.OrdinalIgnoreCase))
+        {
+            IDevice dev = null;
+            try
+            {
+                en.GetDevice(target,out dev);
+                int direction; uint state;
+                ((IEndpoint)dev).GetDataFlow(out direction);
+                dev.GetState(out state);
+                if (direction != flow) throw new InvalidOperationException("该设备不支持所选的输入或输出。");
+                if (state != Active) throw new InvalidOperationException("设备已断开或停用，请重新选择。");
+            }
+            finally { Release(dev); }
+        }
+    }
+
     internal static void RouteRoles(string[] targets, int flow, string[] expected, Action writesComplete = null)
     {
         CheckFlow(flow);
+        RouteTransaction.Validate(targets);
         var en = (IEnum)new MMEnumerator();
         IPolicy policy = null;
         try
         {
-            foreach (string target in System.Linq.Enumerable.Distinct(targets,StringComparer.OrdinalIgnoreCase))
-            {
-                IDevice dev = null;
-                try
-                {
-                    en.GetDevice(target,out dev);
-                    int direction; uint state;
-                    ((IEndpoint)dev).GetDataFlow(out direction);
-                    dev.GetState(out state);
-                    if (direction != flow || state != Active) throw new InvalidOperationException("端口已断开或方向不匹配。");
-                }
-                finally { Release(dev); }
-            }
+            CheckRouteEndpoints(en,targets,flow);
             RouteTransaction.Apply(targets, role => ReadDefault(en,flow,role), (role,target) =>
             {
                 if (policy == null) policy = (IPolicy)new PolicyClient();
                 policy.SetDefaultEndpoint(target,role);
-            }, expected, writesComplete);
+            }, expected, writesComplete, () => CheckRouteEndpoints(en,targets,flow));
+        }
+        catch (COMException error)
+        {
+            string message = error.ErrorCode == NotFound ? "设备已断开，请重新选择。" :
+                "Windows 未能切换默认" + (flow == 0 ? "输出" : "输入") + "（0x" + error.ErrorCode.ToString("X8") + "）。";
+            throw new InvalidOperationException(message,error);
         }
         finally { Release(policy); Release(en); }
     }
