@@ -66,6 +66,8 @@ public sealed class ReleaseWindow
             Thread.Sleep(100);
         } while (wait.Elapsed.TotalSeconds<20);
         if (panel==IntPtr.Zero || Caption(panel)!="桌面音频") throw new TimeoutException("No DeskAudio panel");
+        // v1.8 exposes the update tab as its own accessible button.
+        foreach (var child in Children()) if (Caption(child)=="更新" && IsWindowEnabled(child)) { Press(child,32); return; }
         Rect main;
         if (!GetWindowRect(panel,out main)) throw new InvalidOperationException("Missing window bounds");
         foreach (var h in Children()) {
