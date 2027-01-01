@@ -1,6 +1,6 @@
 # DeskAudio 文档
 
-本目录记录 DeskAudio 的设计方向和维护约定。写给这个工程的维护者和后续贡献者。
+使用桌面音频时，可先看[安装及升级方法](../README.md#安装与升级)和[自动切换与调音](usage.md)。下表按主题列出实现说明和维护约定。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -14,6 +14,7 @@
 | [design/07-algorithm-brief.md](design/07-algorithm-brief.md) | 后台算法交接方案 |
 | [design/08-algorithm-implementation.md](design/08-algorithm-implementation.md) | 开发版实现参数与未测指标 |
 | [design/09-optimization.md](design/09-optimization.md) | 1.7.0 性能对比、智能切换和测试范围 |
+| [design/10-routing-panel.md](design/10-routing-panel.md) | 1.8.0 手动切换、通话角色、设备找回和验证边界 |
 | [MAINTENANCE.md](MAINTENANCE.md) | 构建、测试、提交、发布约定与未验证清单 |
 
 ## 阅读须知
